@@ -11,7 +11,8 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
   auditFails = false, closeAt = null, missingTab = false, hangAt = null, hangChromeAt = null,
   closeDuringPost = false, committedThenLost = false, initialLocal = {}, audits = null,
   wrongSelection = false, unchecked = false, failAuditValue = null, staleResults = 0, closeAuditValue = null,
-  resetSelectionAfterRun = false, scheduleDelay = 0} = {}) {
+  resetSelectionAfterRun = false, scheduleDelay = 0, goldRedirect = false, goldLoginPage = false,
+  captureEmpty = false, signInDuringAudit = null, deniedSignIn = false} = {}) {
   const storage = {local: {...initialLocal}, session: {}};
   let tabExists = !missingTab;
   let shouldClose = closeAt;
@@ -46,7 +47,8 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
       create: async (options) => { calls.tabs++; calls.tabOptions.push(options); tabExists = true; return {id: 1}; }, update: async () => {},
       get: async () => {
         if (!tabExists) throw new Error('No tab with id: 1');
-        return {url: 'https://my.sa.ucsb.edu/gold/AcademicProgress.aspx'};
+        return {url: deniedSignIn ? undefined
+          : goldRedirect ? 'https://sso.ucsb.edu/cas/login' : 'https://my.sa.ucsb.edu/gold/AcademicProgress.aspx'};
       }, remove: async (id) => { tabExists = false; listeners.removed(id); },
     },
     windows: {
@@ -74,9 +76,10 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
         listeners.removed(1);
       }
       if (!tabExists) throw new Error('No tab with id: 1');
+      if (deniedSignIn) throw new Error('Cannot access contents of url "https://sso.ucsb.edu/cas/login". Extension manifest must request permission to access this host.');
       let result;
       switch (func.name) {
-        case 'documentState': result = {ready: true, marked: false}; break;
+        case 'documentState': result = {ready: true, marked: false, signIn: goldLoginPage}; break;
         case 'scheduleState': result = {found: true, ready: scheduleDelay-- <= 0, quarter: 'FALL 2026'}; break;
         case 'auditSelectionState': result = {found: true, ready: true, signature: JSON.stringify(selected), majorArea: selected.major_area, audit: selected.audit}; break;
         case 'ensureInProgressChecked': result = {found: !auditFails, checked: !auditFails && !unchecked}; break;
@@ -84,10 +87,11 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
           if (resetSelectionAfterRun) selected = {major_area: {value: 'DEFAULT', label: 'Other major'}, audit: {value: 'DEFAULT-BS', label: 'Other progress check'}};
           result = {found: true};
           break;
-        case 'auditReadyState': result = {hasResults: true, freshResults: staleResults-- <= 0, running: false}; break;
+        case 'auditReadyState': result = {hasResults: true, freshResults: staleResults-- <= 0, running: false,
+          signIn: selected.audit.value === signInDuringAudit}; break;
         case 'dismissWelcomeLetter': result = {clicked: false}; break;
         case 'domSize': result = 1; break;
-        case 'capturePage': result = '<html>synthetic</html>'; break;
+        case 'capturePage': result = captureEmpty ? null : '<html>synthetic</html>'; break;
         case 'chooseAuditOption':
           calls.selections.push(args);
           if (!wrongSelection) selected[args[0]] = {value: args[1].value || (args[0] === 'major_area' ? 'LS' : 'MATH-BS'), label: args[1].label};
@@ -269,6 +273,22 @@ async function popupScenario(initialState, {respond} = {}) {
   await vm.runInContext(`runSync('sync_all', '${requestId}')`, s.context);
   check(s.calls.posts[0].major_progress_checks[1].major_progress_check === '' && s.storage.local.lastRun.status === 'partial',
     'one failed major is explicitly represented and server decides partial result');
+  for (const fixture of [{goldRedirect: true}, {goldLoginPage: true}, {deniedSignIn: true}, {captureEmpty: true}]) {
+    s = setup({action: 'sync_all', audits: targets, ...fixture});
+    await vm.runInContext(`runSync('sync_all', '${requestId}')`, s.context);
+    const error = s.calls.reports.at(-1);
+    check(s.calls.posts.length === 0 && error.status === 'error'
+      && error.recovery === (fixture.captureEmpty ? 'gold_no_capture' : 'gold_signin_required'),
+    'zero capture reports the right recovery code without submitting');
+    check(!fixture.captureEmpty || error.message.includes("Couldn't capture any GOLD pages"),
+      'unknown capture failure retains the explanation along with the sign-in suggestion');
+  }
+  s = setup({action: 'sync_all', audits: targets, signInDuringAudit: 'MATH-BS', resultStatus: 'partial'});
+  await vm.runInContext(`runSync('sync_all', '${requestId}')`, s.context);
+  check(s.calls.posts[0].schedule_page && s.calls.posts[0].major_progress_checks[0].major_progress_check
+    && !s.calls.posts[0].major_progress_checks[1].major_progress_check
+    && s.calls.posts[0].recovery === 'gold_signin_required'
+    && s.storage.local.lastRun.status === 'partial', 'a login page during a later audit preserves usable captures and recovery');
   s = setup({action: 'sync_all', audits: targets, closeAuditValue: 'MATH-BS'});
   await vm.runInContext(`runSync('sync_all', '${requestId}')`, s.context);
   check(s.calls.posts.length === 0 && s.storage.local.lastRun.status === 'error',

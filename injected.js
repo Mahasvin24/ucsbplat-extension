@@ -21,6 +21,7 @@ export function documentState(token) {
   return {
     ready: document.readyState === "complete",
     marked: document.documentElement.dataset.ucsbplatRun === token,
+    signIn: !!document.querySelector('input[type="password"], form[action*="/cas/login"]'),
   };
 }
 
@@ -32,6 +33,7 @@ export function scheduleState() {
     .some(element => element.getClientRects().length > 0);
   return {
     found: !!dropdown,
+    signIn: !!document.querySelector('input[type="password"], form[action*="/cas/login"]'),
     ready: document.readyState === 'complete' && !!dropdown?.selectedOptions[0]
       && !busy && (!!grid || /^0(?:\.0+)?(?:\s|$)/.test(units?.textContent.trim() || '')),
     quarter: dropdown?.selectedOptions[0]?.textContent.trim() || null,
@@ -116,6 +118,7 @@ export function auditReadyState(token) {
   const grid = document.querySelector("#pageContent_pageContent_DA_GridPlaceHolderRadGrid");
   return {
     hasResults: !!grid,
+    signIn: !!document.querySelector('input[type="password"], form[action*="/cas/login"]'),
     freshResults: !!grid && grid.dataset.ucsbplatAuditRun !== token,
     running: !!spinner && spinner.offsetParent !== null,
     gated: !!gate && gate.offsetParent !== null,

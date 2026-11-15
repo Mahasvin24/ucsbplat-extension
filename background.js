@@ -17,7 +17,7 @@ import {
 const GOLD_ORIGIN = "https://my.sa.ucsb.edu/gold/";
 const GOLD_SCHEDULE_URL = `${GOLD_ORIGIN}StudentSchedule.aspx`;
 const GOLD_AUDIT_URL = `${GOLD_ORIGIN}AcademicProgress.aspx`;
-const GOLD_SIGNED_OUT = "Couldn't reach GOLD. Sign in at my.sa.ucsb.edu/gold and try again.";
+const GOLD_SIGNED_OUT = "GOLD requires you to sign in. Open GOLD, sign in, then start a new sync from your profile.";
 
 const UCSBPLAT_HOST = new URL(UCSBPLAT_ORIGIN).hostname;
 const SYNC_ENDPOINT = `${UCSBPLAT_ORIGIN}/api/extension/gold-sync`;
@@ -45,6 +45,17 @@ let recovery = null;
 let awaitingConfirmation = null;
 
 class AuthError extends Error {}
+class GoldCaptureError extends Error {
+  constructor(message, recovery) {
+    super(message);
+    this.recovery = recovery;
+  }
+}
+
+function noGoldCapture(signInRequired, message) {
+  return signInRequired ? new GoldCaptureError(GOLD_SIGNED_OUT, 'gold_signin_required')
+    : new GoldCaptureError(`${message} Check that you're signed in to GOLD, then start a new sync.`, 'gold_no_capture');
+}
 class AutomationTabClosedError extends Error {
   constructor() {
     super("The GOLD tab was closed. Start a new update from your UCSBPlat profile.");
@@ -317,8 +328,12 @@ async function runSync(action, requestId) {
     tabId = tab.id;
     automationTabId = tabId;
     await chrome.storage.session.set({ automationTabId: tabId });
-    await waitForDocument(tabId, "", "GOLD didn't load in time.");
-    await assertOnGold(tabId);
+    try {
+      await waitForDocument(tabId, "", "GOLD didn't load in time.");
+    } catch (error) {
+      if (error instanceof AutomationTabClosedError || error instanceof GoldCaptureError) throw error;
+      throw noGoldCapture(await goldSignInRequired(tabId, error), reason(error));
+    }
 
     const warnings = [];
     if (action === ACTION_SYNC_ALL && Array.isArray(job.audits)) {
@@ -327,49 +342,58 @@ async function runSync(action, requestId) {
       }
       const schedule = await captureSchedule(tabId, warnings, false, totalSteps);
       const captures = [];
+      let signInRequired = schedule.signInRequired;
       for (const [index, target] of job.audits.entries()) {
-        await setRun({step: `Preparing major ${index + 1} of ${job.audits.length}: ${target.label}…`,
+        if (!signInRequired) await setRun({step: `Preparing major ${index + 1} of ${job.audits.length}: ${target.label}…`,
           progress: {current: 3 + 3 * index, total: totalSteps}});
-        const audit = await captureAudit(tabId, warnings, target.audit_selection, true, {index, total: totalSteps});
+        const audit = signInRequired ? {} : await captureAudit(tabId, warnings, target.audit_selection, true,
+          {index, total: totalSteps});
+        signInRequired ||= audit.signInRequired;
         captures.push({audit_id: target.audit_id, major_progress_check: audit.html ?? '',
           ...(audit.selection ? {audit_selection: audit.selection} : {})});
       }
       if (!schedule.html && !captures.some((capture) => capture.major_progress_check)) {
-        throw new Error("Couldn't capture any GOLD pages. Your saved data was kept.");
+        throw noGoldCapture(signInRequired, "Couldn't capture any GOLD pages. Your saved data was kept.");
       }
       throwIfTabClosed();
-      await setRun({step: 'Saving your schedule and major progress to UCSBPlat…', progress: {current: totalSteps - 1, total: totalSteps}});
+      await setRun({step: 'Saving your schedule and major progress to UCSBPlat…', progress: {current: totalSteps - 1, total: totalSteps},
+        ...(signInRequired ? {recovery: 'gold_signin_required'} : {})});
       throwIfTabClosed();
-      await submit({schedule_page: schedule.html ?? '', major_progress_checks: captures, action, request_id: requestId},
+      await submit({schedule_page: schedule.html ?? '', major_progress_checks: captures, action, request_id: requestId,
+        ...(signInRequired ? {recovery: 'gold_signin_required'} : {})},
         {warnings, action, requestId, totalSteps});
       return;
     }
     const schedule = await captureSchedule(tabId, warnings, false, totalSteps);
-    const audit = await captureAudit(
+    const audit = schedule.signInRequired ? {} : await captureAudit(
       tabId,
       warnings,
       savedSelection,
       true,
       {index: 0, total: totalSteps},
     );
-    if (action !== ACTION_SYNC_ALL && !audit.html) {
-      throw new Error(audit.error || "Couldn't capture that major's progress check. Your saved majors were not changed.");
-    }
+    const signInRequired = schedule.signInRequired || audit.signInRequired;
     if (!schedule.html && !audit.html) {
-      throw new Error("Couldn't capture either GOLD page. Try again in a minute.");
+      throw noGoldCapture(signInRequired, "Couldn't capture either GOLD page. Your saved data was kept.");
+    }
+    if (action !== ACTION_SYNC_ALL && !audit.html) {
+      if (signInRequired) throw noGoldCapture(true);
+      throw new Error(audit.error || "Couldn't capture that major's progress check. Your saved majors were not changed.");
     }
     if (schedule.html && !audit.html) {
       warnings.push("Sent your schedule only — UCSBPlat kept the major and requirements it already had.");
     }
 
     throwIfTabClosed();
-    await setRun({step: "Saving to UCSBPlat…", progress: {current: totalSteps - 1, total: totalSteps}});
+    await setRun({step: "Saving to UCSBPlat…", progress: {current: totalSteps - 1, total: totalSteps},
+      ...(signInRequired ? {recovery: 'gold_signin_required'} : {})});
     throwIfTabClosed();
     await submit(
       {
         schedule_page: schedule.html ?? "",
         major_progress_check: audit.html ?? "",
         ...(audit.selection ? { audit_selection: audit.selection } : {}),
+        ...(signInRequired ? {recovery: 'gold_signin_required'} : {}),
         action,
         ...(requestId ? { request_id: requestId } : {}),
       },
@@ -400,6 +424,7 @@ async function captureSchedule(tabId, warnings, navigateToSchedule = false, tota
     let state;
     while (Date.now() < deadline) {
       state = await inject(tabId, scheduleState);
+      if (state.signIn) throw noGoldCapture(true);
       if (state.ready) break;
       await assertOnGold(tabId);
       await sleep(300);
@@ -412,7 +437,7 @@ async function captureSchedule(tabId, warnings, navigateToSchedule = false, tota
     if (error instanceof AutomationTabClosedError) throw error;
     throwIfTabClosed();
     warnings.push(`Couldn't capture your schedule (${reason(error)}). Schedule details weren't updated.`);
-    return { html: null, quarter: null };
+    return { html: null, quarter: null, signInRequired: await goldSignInRequired(tabId, error) };
   }
 }
 
@@ -460,7 +485,7 @@ async function captureAudit(tabId, warnings, savedSelection, navigateToAudit = t
     if (error instanceof AutomationTabClosedError) throw error;
     throwIfTabClosed();
     warnings.push(`Couldn't run ${savedSelection?.audit?.label || 'your major'} progress check (${reason(error)}).`);
-    return { html: null, selection: null, error: reason(error) };
+    return { html: null, selection: null, error: reason(error), signInRequired: await goldSignInRequired(tabId, error) };
   }
 }
 
@@ -550,6 +575,7 @@ async function submit(payload, context, confirmMajorChange = false) {
     }
     awaitingConfirmation = null;
     await setRun({ status: data.status === "partial" ? "partial" : "success", step: "", message: data.message ?? "Update saved.",
+      ...(data.status === 'success' ? {recovery: null} : {}),
       ...(context.totalSteps ? {progress: {current: data.status === 'success' ? context.totalSteps : context.totalSteps - 1,
         total: context.totalSteps}} : {}), finishedAt: Date.now() });
     return;
@@ -656,7 +682,8 @@ async function reportFailure(error) {
     }
     return;
   }
-  await setRun({ status: "error", step: "", message: reason(error), finishedAt: Date.now() });
+  await setRun({ status: "error", step: "", message: reason(error), finishedAt: Date.now(),
+    ...(error instanceof GoldCaptureError ? {recovery: error.recovery} : {}) });
 }
 
 async function readJson(response) {
@@ -691,9 +718,13 @@ async function waitForDocument(tabId, token, timeoutMessage, timeoutMs = 60_000)
     try {
       const state = await inject(tabId, documentState, [token]);
       erroringSince = null;
-      if (state.ready && !state.marked) return;
+      if (state.ready && !state.marked) {
+        await assertOnGold(tabId, state.signIn);
+        return;
+      }
     } catch (error) {
-      if (error instanceof AutomationTabClosedError) throw error;
+      if (error instanceof AutomationTabClosedError || error instanceof GoldCaptureError) throw error;
+      if (deniedGoldSignIn(error)) throw noGoldCapture(true);
       erroringSince ??= Date.now();
       if (Date.now() - erroringSince > 8_000) await assertOnGold(tabId);
     }
@@ -708,9 +739,12 @@ async function waitForResults(tabId, token) {
     let state;
     try { state = await inject(tabId, auditReadyState, [token]); } catch (error) {
       if (error instanceof AutomationTabClosedError) throw error;
+      if (deniedGoldSignIn(error)) throw noGoldCapture(true);
+      await assertOnGold(tabId);
       await sleep(300);
       continue;
     }
+    if (state.signIn) throw noGoldCapture(true);
     if (state.gated) {
       await dismissGate(tabId);
       continue;
@@ -732,11 +766,42 @@ async function waitForDomSettle(tabId) {
   }
 }
 
-async function assertOnGold(tabId) {
+function isGoldSignInUrl(value) {
+  if (!value) return false;
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  return (url.protocol === 'https:' && /^(?:sso|login|cas|idp)\.ucsb\.edu$/.test(url.hostname))
+    || (url.origin === new URL(GOLD_ORIGIN).origin && /\/(?:login|signin)(?:\.aspx|\/|$)/i.test(url.pathname));
+}
+
+function deniedGoldSignIn(error) {
+  // Chrome may hide a cross-origin tab URL but include it in the scripting error.
+  return isGoldSignInUrl(reason(error).match(/^Cannot access contents of url "([^"]+)"/i)?.[1]);
+}
+
+async function assertOnGold(tabId, signIn = false) {
   throwIfTabClosed();
   let tab;
   try { tab = await chrome.tabs.get(tabId); } catch { throw new AutomationTabClosedError(); }
-  if (!tab.url?.startsWith(GOLD_ORIGIN)) throw new Error(GOLD_SIGNED_OUT);
+  if (signIn || isGoldSignInUrl(tab.url)) {
+    throw noGoldCapture(true);
+  }
+  if (!tab.url?.startsWith(GOLD_ORIGIN)) {
+    throw noGoldCapture(false, "Couldn't reach the GOLD page.");
+  }
+}
+
+async function goldSignInRequired(tabId, error) {
+  if (error instanceof GoldCaptureError) return error.recovery === 'gold_signin_required';
+  if (deniedGoldSignIn(error)) return true;
+  try {
+    await assertOnGold(tabId);
+    const state = await inject(tabId, documentState);
+    return !!state?.signIn;
+  } catch (checkError) {
+    if (checkError instanceof AutomationTabClosedError) throw checkError;
+    return checkError instanceof GoldCaptureError && checkError.recovery === 'gold_signin_required';
+  }
 }
 
 async function inject(tabId, func, args = []) {
@@ -760,7 +825,7 @@ async function setRun(patch) {
       || (!patch.status && patch.step))) {
     const job = await reportWebsiteStatus(activeRequestId, patch.status === "signin" ? "error" : patch.status || 'running',
       patch.message || patch.step || "Working in GOLD…",
-      Object.hasOwn(patch, 'progress') ? patch.progress : lastRun.progress);
+      Object.hasOwn(patch, 'progress') ? patch.progress : lastRun.progress, patch.recovery);
     if (["success", "partial"].includes(job?.status)) {
       patch = {...patch, status: job.status, message: job.message, step: '',
         ...(job.progress ? {progress: job.progress} : {}), finishedAt: Date.now()};
@@ -793,11 +858,11 @@ async function getWebsiteRequest(requestId) {
   return job;
 }
 
-async function reportWebsiteStatus(requestId, status, message, progress = null) {
+async function reportWebsiteStatus(requestId, status, message, progress = null, recovery = null) {
   try {
     const response = await websiteFetch(`${UCSBPLAT_ORIGIN}/api/extension/sync-requests/${requestId}`, {
       method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({status, message, ...(progress ? {progress} : {})}),
+      body: JSON.stringify({status, message, ...(progress ? {progress} : {}), ...(recovery ? {recovery} : {})}),
     }, 5000);
     return response.ok ? readJson(response) : null;
   } catch {
