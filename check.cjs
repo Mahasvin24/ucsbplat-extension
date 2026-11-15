@@ -12,11 +12,12 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
   closeDuringPost = false, committedThenLost = false, initialLocal = {}, audits = null,
   wrongSelection = false, unchecked = false, failAuditValue = null, staleResults = 0, closeAuditValue = null,
   resetSelectionAfterRun = false, scheduleDelay = 0, goldRedirect = false, goldLoginPage = false,
-  captureEmpty = false, signInDuringAudit = null, deniedSignIn = false} = {}) {
+  captureEmpty = false, signInDuringAudit = null, deniedSignIn = false, resultsNavigation = false} = {}) {
   const storage = {local: {...initialLocal}, session: {}};
   let tabExists = !missingTab;
   let shouldClose = closeAt;
   let shouldHang = hangAt;
+  let navigating = false;
   const listeners = {updated: []};
   const calls = {popup: 0, tabs: 0, posts: [], selections: [], reports: [], injections: [], runs: [], tabOptions: [], focused: 0};
   let syncWindowExists = false;
@@ -47,6 +48,7 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
       create: async (options) => { calls.tabs++; calls.tabOptions.push(options); tabExists = true; return {id: 1}; }, update: async () => {},
       get: async () => {
         if (!tabExists) throw new Error('No tab with id: 1');
+        if (navigating) return {url: 'about:blank'};
         return {url: deniedSignIn ? undefined
           : goldRedirect ? 'https://sso.ucsb.edu/cas/login' : 'https://my.sa.ucsb.edu/gold/AcademicProgress.aspx'};
       }, remove: async (id) => { tabExists = false; listeners.removed(id); },
@@ -77,6 +79,12 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
       }
       if (!tabExists) throw new Error('No tab with id: 1');
       if (deniedSignIn) throw new Error('Cannot access contents of url "https://sso.ucsb.edu/cas/login". Extension manifest must request permission to access this host.');
+      if (func.name === 'auditReadyState' && resultsNavigation) {
+        resultsNavigation = false;
+        navigating = true;
+        throw new Error('The frame is showing an error page');
+      }
+      navigating = false;
       let result;
       switch (func.name) {
         case 'documentState': result = {ready: true, marked: false, signIn: goldLoginPage}; break;
@@ -289,6 +297,10 @@ async function popupScenario(initialState, {respond} = {}) {
     && !s.calls.posts[0].major_progress_checks[1].major_progress_check
     && s.calls.posts[0].recovery === 'gold_signin_required'
     && s.storage.local.lastRun.status === 'partial', 'a login page during a later audit preserves usable captures and recovery');
+  s = setup({action: 'sync_all', audits: targets, resultsNavigation: true});
+  await vm.runInContext(`runSync('sync_all', '${requestId}')`, s.context);
+  check(s.storage.local.lastRun.status === 'success' && s.calls.posts[0].major_progress_checks.every(c => c.major_progress_check),
+    'a transient navigation while waiting for audit results still permits a complete save');
   s = setup({action: 'sync_all', audits: targets, closeAuditValue: 'MATH-BS'});
   await vm.runInContext(`runSync('sync_all', '${requestId}')`, s.context);
   check(s.calls.posts.length === 0 && s.storage.local.lastRun.status === 'error',

@@ -739,8 +739,9 @@ async function waitForResults(tabId, token) {
     let state;
     try { state = await inject(tabId, auditReadyState, [token]); } catch (error) {
       if (error instanceof AutomationTabClosedError) throw error;
-      if (deniedGoldSignIn(error)) throw noGoldCapture(true);
-      await assertOnGold(tabId);
+      // A normal GOLD navigation can briefly make scripting unavailable.
+      // Only a confirmed sign-in interruption should stop the results wait.
+      if (await goldSignInRequired(tabId, error)) throw noGoldCapture(true);
       await sleep(300);
       continue;
     }
