@@ -12,7 +12,8 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
   closeDuringPost = false, committedThenLost = false, initialLocal = {}, audits = null,
   wrongSelection = false, unchecked = false, failAuditValue = null, staleResults = 0, closeAuditValue = null,
   resetSelectionAfterRun = false, scheduleDelay = 0, goldRedirect = false, goldLoginPage = false,
-  captureEmpty = false, signInDuringAudit = null, deniedSignIn = false, resultsNavigation = false} = {}) {
+  captureEmpty = false, signInDuringAudit = null, deniedSignIn = false, resultsNavigation = false,
+  targetQuarter = null, quarterOffered = true, staleSchedule = 0} = {}) {
   const storage = {local: {...initialLocal}, session: {}};
   let tabExists = !missingTab;
   let shouldClose = closeAt;
@@ -28,6 +29,9 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
     major_area: {value: 'ENGR', label: 'Engineering'}, audit: {value: 'CMPSC-BS', label: 'CS'},
   }};
   if (audits) job.audits = audits;
+  if (targetQuarter) job.schedule_quarter = targetQuarter;
+  let scheduleQuarter = 'FALL 2026';
+  let clockAdvance = 0;
   let selected = {major_area: {value: 'LS', label: 'Letters and Science'}, audit: {value: 'MATH-BS', label: 'Math'}};
   const makeStorage = (area) => ({
     get: async (keys) => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map((key) => [key, storage[area][key]])),
@@ -88,7 +92,18 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
       let result;
       switch (func.name) {
         case 'documentState': result = {ready: true, marked: false, signIn: goldLoginPage}; break;
-        case 'scheduleState': result = {found: true, ready: scheduleDelay-- <= 0, quarter: 'FALL 2026'}; break;
+        case 'scheduleState': result = {found: true, ready: scheduleDelay-- <= 0, quarter: scheduleQuarter}; break;
+        case 'scheduleQuarterOptions':
+          result = {ready: true, options: ['Fall 2026', 'Winter 2027', 'Spring 2027', 'Summer 2027', 'choose']};
+          break;
+        case 'selectScheduleQuarter':
+          if (quarterOffered) scheduleQuarter = args[0];
+          result = {matched: quarterOffered, changed: quarterOffered};
+          break;
+        case 'scheduleQuarterResponse':
+          if (staleSchedule === Infinity) clockAdvance = 31_000;
+          result = staleSchedule-- <= 0;
+          break;
         case 'auditSelectionState': result = {found: true, ready: true, signature: JSON.stringify(selected), majorArea: selected.major_area, audit: selected.audit}; break;
         case 'ensureInProgressChecked': result = {found: !auditFails, checked: !auditFails && !unchecked}; break;
         case 'clickRunAudit':
@@ -99,7 +114,7 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
           signIn: selected.audit.value === signInDuringAudit}; break;
         case 'dismissWelcomeLetter': result = {clicked: false}; break;
         case 'domSize': result = 1; break;
-        case 'capturePage': result = captureEmpty ? null : '<html>synthetic</html>'; break;
+        case 'capturePage': result = captureEmpty ? null : args?.[0] ? `<html>${scheduleQuarter}</html>` : '<html>synthetic</html>'; break;
         case 'chooseAuditOption':
           calls.selections.push(args);
           if (!wrongSelection) selected[args[0]] = {value: args[1].value || (args[0] === 'major_area' ? 'LS' : 'MATH-BS'), label: args[1].label};
@@ -111,7 +126,8 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
   };
   const response = (status, body) => ({ok: status >= 200 && status < 300, status, json: async () => body});
   const context = vm.createContext({
-    chrome, URL, Date, Set, Promise, Error, AbortController, clearTimeout, crypto: {randomUUID: () => 'test'},
+    chrome, URL, Date: class extends Date { static now() { return Date.now() + clockAdvance; } },
+    Set, Promise, Error, AbortController, clearTimeout, crypto: {randomUUID: () => 'test'},
     setTimeout: (fn, ms) => setTimeout(fn, ms >= 5000 && !hangAt ? ms : 0),
     fetch: async (url, opts = {}) => {
       if (shouldHang && url.includes(shouldHang)) {
@@ -143,7 +159,8 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
   });
   for (const name of ['auditSelectionState', 'auditReadyState', 'capturePage', 'chooseAuditOption',
     'clickExpandAll', 'clickRunAudit', 'dismissWelcomeLetter', 'documentState', 'domSize',
-    'ensureInProgressChecked', 'markDocument', 'scheduleState']) {
+    'ensureInProgressChecked', 'markDocument', 'scheduleState', 'scheduleQuarterOptions',
+    'selectScheduleQuarter', 'scheduleQuarterResponse']) {
     context[name] = ({[name]: function () {}})[name];
   }
   vm.runInContext(source, context);
@@ -218,6 +235,22 @@ async function popupScenario(initialState, {respond} = {}) {
   check(reply.error === 'unsupported_action', 'unknown action rejected');
   s.listeners.external({type: 'UCSBPLAT_EXTENSION_PING'}, {url: 'https://ucsbplat.com'}, (r) => { reply = r; });
   check(reply.protocolVersion === 5, 'protocol version identifies multi-major extension');
+  check(reply.scheduleQuarterSelection === true, 'explicit quarter capability is advertised without changing v5');
+  let discovery = setup();
+  await new Promise((resolve) => {
+    let called = false;
+    discovery.listeners.external({type: 'UCSBPLAT_SCHEDULE_QUARTERS'}, {url: 'https://evil.example'}, () => { called = true; });
+    setImmediate(() => { check(!called && !discovery.calls.tabs, 'untrusted page cannot discover GOLD quarters'); resolve(); });
+  });
+  const available = await new Promise(resolve => discovery.listeners.external(
+    {type: 'UCSBPLAT_SCHEDULE_QUARTERS'}, {url: 'https://ucsbplat.com/profile/home'}, resolve));
+  check(available.ok && available.quarters.join(',') === 'FALL 2026,WINTER 2027,SPRING 2027,SUMMER 2027'
+    && discovery.calls.tabs === 1 && !discovery.calls.posts.length && !discovery.calls.popup,
+  'trusted discovery opens just the schedule dropdown and returns the available quarter labels');
+  discovery = setup({getStatus: 401});
+  const signedOut = await new Promise(resolve => discovery.listeners.external(
+    {type: 'UCSBPLAT_SCHEDULE_QUARTERS'}, {url: 'https://ucsbplat.com/profile/home'}, resolve));
+  check(!signedOut.ok && !discovery.calls.tabs, 'quarter discovery requires an active website session');
   await vm.runInContext(`prepareWebsiteAction('add_major', '${requestId}')`, s.context);
   check(s.storage.session.pendingWebsiteAction.requestId === requestId && s.calls.tabs === 0, 'preparation does not start GOLD');
   await vm.runInContext(`runSync('add_major', '${requestId}')`, s.context);
@@ -245,6 +278,19 @@ async function popupScenario(initialState, {respond} = {}) {
   await vm.runInContext(`runSync('add_major', '${requestId}')`, s.context);
   check(s.calls.injections.filter(name => name === 'scheduleState').length === 3 && s.calls.posts[0].schedule_page,
     'schedule capture polls until content is ready before capturing');
+  s = setup({targetQuarter: 'WINTER 2027', staleSchedule: 2});
+  await vm.runInContext(`runSync('add_major', '${requestId}')`, s.context);
+  check(s.calls.injections.filter(name => name === 'scheduleQuarterResponse').length === 3
+    && s.calls.posts[0].schedule_page === '<html>WINTER 2027</html>',
+  'worker checks the fresh quarter response before uploading');
+  s = setup({targetQuarter: 'WINTER 2027', staleSchedule: Infinity, resultStatus: 'partial'});
+  await vm.runInContext(`runSync('add_major', '${requestId}')`, s.context);
+  check(s.calls.posts[0].schedule_page === '' && s.calls.posts[0].schedule_issue === 'not_loaded'
+    && s.calls.posts[0].major_progress_check, 'an unverifiable quarter times out and never uploads its schedule');
+  s = setup({targetQuarter: 'SUMMER 2027', quarterOffered: false, resultStatus: 'partial'});
+  await vm.runInContext(`runSync('add_major', '${requestId}')`, s.context);
+  check(s.calls.posts[0].schedule_page === '' && s.calls.posts[0].schedule_issue === 'unavailable'
+    && s.calls.posts[0].major_progress_check, 'worker continues the audit without submitting a different quarter');
   s = setup({action: 'sync_all'}); await vm.runInContext(`runSync('sync_all', '${requestId}')`, s.context);
   check(s.calls.selections.length === 2 && s.calls.selections[1][1].value === 'CMPSC-BS', 'normal sync restores primary selectors');
   const targets = [

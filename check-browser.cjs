@@ -136,6 +136,118 @@ const fixture = `<!doctype html><html><body>
       }, prefix);
       check((await page.evaluate(() => scheduleState())).ready, 'explicit zero-unit schedule is a valid empty capture');
     }
+    const quarterFixture = `<select id="pageContent_quarterDropDown">
+      <option value="20264" selected>Fall 2026</option><option value="20271">Winter 2027</option>
+      <option value="20272">Spring 2027</option><option disabled value="20273">Summer 2027</option>
+      <option value="20274">Fall 2027</option></select>
+      <div id="pageContent_ScheduleGrid"><div class="scheduleItem">
+      <p class="courseTitle">MATH 108B - Old class</p>
+      <div class="col-lg-info-first"><div class="col-sm-3 col-xs-4">31765</div>
+      <div class="col-sm-4 col-xs-4">4 Units</div></div></div></div>
+      <span id="pageContent_totalUnitsScheduleWaitlistLabel">4 Units</span>`;
+    await page.setContent(quarterFixture);
+    await page.addScriptTag({content: injected});
+    const offered = await page.evaluate(() => scheduleQuarterOptions());
+    check(offered.ready && offered.options.join(',') === 'Fall 2026,Winter 2027,Spring 2027,Fall 2027',
+      'quarter discovery lists enabled options across the year boundary');
+    check(!(await page.evaluate(() => selectScheduleQuarter('SUMMER 2027', 'unavailable'))).matched,
+      'disabled quarter leaves the existing schedule untouched');
+    check((await page.evaluate(() => selectScheduleQuarter('FALL 2026', 'already'))).changed === false,
+      'already-selected quarter needs no postback');
+    check((await page.evaluate(() => selectScheduleQuarter('WINTER 2027', 'winter'))).changed,
+      'extension selects an offered target by label');
+    check(await page.evaluate(() => !scheduleQuarterResponse('winter') && capturePage('WINTER 2027', 'winter') === null),
+      'a new select value alone cannot capture the old grid');
+    await page.evaluate(() => {
+      const course = document.querySelector('.scheduleItem');
+      course.insertAdjacentHTML('beforeend', '<span hidden>Updating schedule</span><div>Loading courses…</div>');
+      course.querySelector('.courseTitle').insertAdjacentHTML('afterbegin', '<span style="display:none">ENGL 10 - Loading </span>');
+      course.querySelector('.col-lg-info-first').insertAdjacentHTML('afterbegin', '<div>99999</div>');
+    });
+    check(await page.evaluate(() => !scheduleQuarterResponse('winter') && capturePage('WINTER 2027', 'winter') === null),
+      'hidden and visible status changes in the old course do not verify a new schedule');
+    await page.evaluate(() => document.querySelector('[id$="totalUnitsScheduleWaitlistLabel"]').textContent = '8 Units');
+    check(await page.evaluate(() => !scheduleQuarterResponse('winter')), 'a total update cannot certify a stale course grid');
+    await page.evaluate(() => document.querySelector('#pageContent_ScheduleGrid').replaceChildren());
+    check(await page.evaluate(() => !scheduleQuarterResponse('winter')), 'an empty grid does not verify a nonzero schedule');
+    await page.evaluate(() => {
+      document.querySelector('#pageContent_ScheduleGrid').innerHTML = '<div class="scheduleItem">'
+        + '<p class="courseTitle">MATH 108B - Old class</p>'
+        + '<div class="col-lg-info-first"><div class="col-sm-3 col-xs-4">31765</div>'
+        + '<div class="col-sm-4 col-xs-4">4 Units</div></div></div>';
+    });
+    check(await page.evaluate(() => !scheduleQuarterResponse('winter')), 'temporarily removing the old grid does not certify its return');
+    await page.evaluate(() => document.querySelector('.courseTitle').textContent = 'WRIT 50 - Winter class');
+    check(await page.evaluate(() => !scheduleQuarterResponse('winter')), 'a refreshed course under a mismatched total is still loading');
+    await page.evaluate(() => document.querySelector('[id$="totalUnitsScheduleWaitlistLabel"]').textContent = '4 Units');
+    const winterCapture = await page.evaluate(() => capturePage('WINTER 2027', 'winter'));
+    check(winterCapture?.includes('WRIT 50') && !winterCapture.includes('MATH 108B'),
+      'the updated schedule is captured after the in-place response');
+    check(await page.evaluate(() => capturePage('SPRING 2027') === null), 'capture rechecks the selected target');
+    await page.evaluate(() => {
+      document.querySelector('select').insertAdjacentHTML('beforeend', '<option value="summer-new">Summer 2027</option>');
+      selectScheduleQuarter('SUMMER 2027', 'summer');
+      document.querySelector('#pageContent_ScheduleGrid').remove();
+      document.querySelector('[id$="totalUnitsScheduleWaitlistLabel"]').textContent = '0 Units';
+    });
+    check(await page.evaluate(() => scheduleQuarterResponse('summer') && capturePage('SUMMER 2027', 'summer') !== null),
+      'an offered summer quarter can complete with a fresh explicit empty result');
+    await page.evaluate(() => document.querySelector('select').insertAdjacentHTML('beforeend', '<option value="dup">Spring 2027</option>'));
+    check(!(await page.evaluate(() => selectScheduleQuarter('SPRING 2027', 'duplicate'))).matched,
+      'duplicate target labels are ambiguous');
+    await page.goto('about:blank');
+    await page.setContent(quarterFixture.replace('value="20264" selected','value="20264"').replace('value="20272"', 'value="20272" selected'));
+    await page.addScriptTag({content: injected});
+    check(await page.evaluate(() => scheduleQuarterResponse('previous-document') && capturePage('SPRING 2027', 'previous-document') !== null),
+      'a new document can return the requested quarter even when its course text matches');
+    await page.evaluate(() => {
+      const grid = document.querySelector('#pageContent_ScheduleGrid');
+      const first = grid.querySelector('.scheduleItem');
+      grid.insertAdjacentHTML('beforeend', '<div class="scheduleItem"><p class="courseTitle">ENGL 10 - Other class</p>'
+        + '<div class="col-lg-info-first"><div class="col-sm-4 col-xs-4">4 Units</div></div></div>');
+      document.querySelector('[id$="totalUnitsScheduleWaitlistLabel"]').textContent = '8 Units';
+      selectScheduleQuarter('WINTER 2027', 'subset');
+      first.remove();
+    });
+    check(await page.evaluate(() => !scheduleQuarterResponse('subset')), 'dropping an old enrollment alone does not verify a response');
+    await page.setContent(quarterFixture);
+    await page.addScriptTag({content: injected});
+    await page.evaluate(() => {
+      selectScheduleQuarter('WINTER 2027', 'same-course');
+      document.querySelector('.col-lg-info-first div').textContent = '41987';
+    });
+    check(await page.evaluate(() => scheduleQuarterResponse('same-course')), 'a new enrolled section verifies a response for the same course');
+    await page.setContent(quarterFixture);
+    await page.addScriptTag({content: injected});
+    await page.evaluate(() => document.querySelector('.courseTitle').remove());
+    check((await page.evaluate(() => selectScheduleQuarter('WINTER 2027', 'initially-loading'))).waiting,
+      'changing the quarter waits for the starting page to return recognizable schedule data');
+    await page.setContent(quarterFixture);
+    await page.addScriptTag({content: injected});
+    await page.evaluate(() => {
+      const grid = document.querySelector('#pageContent_ScheduleGrid');
+      grid.insertAdjacentHTML('beforeend', '<div class="scheduleItem"><p class="courseTitle">WRIT 50 - Old writing class</p>'
+        + '<div class="col-lg-info-first"><div class="col-sm-4 col-xs-4">4 Units</div></div></div>');
+      document.querySelector('[id$="totalUnitsScheduleWaitlistLabel"]').textContent = '8 Units';
+      selectScheduleQuarter('WINTER 2027', 'mixed');
+      grid.querySelector('.courseTitle').textContent = 'MATH 108C - New math class';
+    });
+    check(await page.evaluate(() => !scheduleQuarterResponse('mixed') && capturePage('WINTER 2027', 'mixed') === null),
+      'replacing only one old course in place does not verify the target');
+    await page.evaluate(() => {
+      const grid = document.querySelector('#pageContent_ScheduleGrid');
+      grid.replaceWith(grid.cloneNode(true));
+    });
+    check(await page.evaluate(() => !scheduleQuarterResponse('mixed') && capturePage('WINTER 2027', 'mixed') === null),
+      'a replacement grid with a copied old enrollment remains stale');
+    await page.evaluate(() => {
+      const titles = document.querySelectorAll('#pageContent_ScheduleGrid .courseTitle');
+      titles[1].textContent = 'WRIT 105 - New writing class';
+    });
+    check(await page.evaluate(() => {
+      const capture = capturePage('WINTER 2027', 'mixed');
+      return scheduleQuarterResponse('mixed') && capture?.includes('WRIT 105') && !capture.includes('WRIT 50');
+    }), 'a complete changed enrollment set with a reconciled total can be captured');
     console.log(`${passed} real-browser GOLD control checks passed`);
   } finally {
     await browser.close();
