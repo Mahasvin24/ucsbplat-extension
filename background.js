@@ -11,7 +11,10 @@ import {
   domSize,
   ensureInProgressChecked,
   markDocument,
+  scheduleQuarterOptions,
+  scheduleQuarterResponse,
   scheduleState,
+  selectScheduleQuarter,
 } from "./injected.js";
 
 const GOLD_ORIGIN = "https://my.sa.ucsb.edu/gold/";
@@ -153,8 +156,16 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
       ok: true,
       protocolVersion: EXTERNAL_PROTOCOL_VERSION,
       extensionVersion: chrome.runtime.getManifest().version,
+      scheduleQuarterSelection: true,
     });
     return;
+  }
+
+  if (message?.type === "UCSBPLAT_SCHEDULE_QUARTERS") {
+    readScheduleQuarters()
+      .then(quarters => sendResponse({ok: true, quarters}))
+      .catch(error => sendResponse({ok: false, message: reason(error), recovery: error.recovery}));
+    return true;
   }
 
   if (message?.type === "UCSBPLAT_PREPARE_ACTION") {
@@ -340,7 +351,7 @@ async function runSync(action, requestId) {
       if (!job.audits.length || job.audits.some((audit) => !audit.audit_selection)) {
         throw new Error('UCSBPlat did not provide the saved major selections. Start a new update.');
       }
-      const schedule = await captureSchedule(tabId, warnings, false, totalSteps);
+      const schedule = await captureSchedule(tabId, warnings, totalSteps, job.schedule_quarter);
       const captures = [];
       let signInRequired = schedule.signInRequired;
       for (const [index, target] of job.audits.entries()) {
@@ -353,6 +364,7 @@ async function runSync(action, requestId) {
           ...(audit.selection ? {audit_selection: audit.selection} : {})});
       }
       if (!schedule.html && !captures.some((capture) => capture.major_progress_check)) {
+        if (schedule.issue && !signInRequired) throw new Error(schedule.message);
         throw noGoldCapture(signInRequired, "Couldn't capture any GOLD pages. Your saved data was kept.");
       }
       throwIfTabClosed();
@@ -360,11 +372,12 @@ async function runSync(action, requestId) {
         ...(signInRequired ? {recovery: 'gold_signin_required'} : {})});
       throwIfTabClosed();
       await submit({schedule_page: schedule.html ?? '', major_progress_checks: captures, action, request_id: requestId,
+        ...(schedule.issue ? {schedule_issue: schedule.issue} : {}),
         ...(signInRequired ? {recovery: 'gold_signin_required'} : {})},
         {warnings, action, requestId, totalSteps});
       return;
     }
-    const schedule = await captureSchedule(tabId, warnings, false, totalSteps);
+    const schedule = await captureSchedule(tabId, warnings, totalSteps, job.schedule_quarter);
     const audit = schedule.signInRequired ? {} : await captureAudit(
       tabId,
       warnings,
@@ -374,6 +387,7 @@ async function runSync(action, requestId) {
     );
     const signInRequired = schedule.signInRequired || audit.signInRequired;
     if (!schedule.html && !audit.html) {
+      if (schedule.issue && !signInRequired) throw new Error(schedule.message);
       throw noGoldCapture(signInRequired, "Couldn't capture either GOLD page. Your saved data was kept.");
     }
     if (action !== ACTION_SYNC_ALL && !audit.html) {
@@ -391,6 +405,7 @@ async function runSync(action, requestId) {
     await submit(
       {
         schedule_page: schedule.html ?? "",
+        ...(schedule.issue ? {schedule_issue: schedule.issue} : {}),
         major_progress_check: audit.html ?? "",
         ...(audit.selection ? { audit_selection: audit.selection } : {}),
         ...(signInRequired ? {recovery: 'gold_signin_required'} : {}),
@@ -410,34 +425,112 @@ async function runSync(action, requestId) {
   }
 }
 
-async function captureSchedule(tabId, warnings, navigateToSchedule = false, totalSteps = 7) {
+function normalizeScheduleQuarter(label) {
+  const normalized = label?.trim().replace(/\s+/g, ' ').toUpperCase();
+  return /^(FALL|WINTER|SPRING|SUMMER) \d{4}$/.test(normalized || '') ? normalized : null;
+}
+
+async function waitForScheduleOptions(tabId) {
+  const deadline = Date.now() + 12_000;
+  while (Date.now() < deadline) {
+    await assertOnGold(tabId);
+    const state = await inject(tabId, scheduleQuarterOptions);
+    if (state.ready) return state.options;
+    await sleep(300);
+  }
+  throw new Error("GOLD didn't show its schedule quarters. Try again.");
+}
+
+async function readScheduleQuarters() {
+  await ensureRecovered();
+  if (running || preparing || awaitingConfirmation) throw new Error("Wait for the current GOLD sync to finish.");
+  preparing = true;
+  automationTabClosed = false;
+  automationController = new AbortController();
+  let tabId = null;
   try {
-    if (navigateToSchedule) {
-      await setRun({ step: "Opening your schedule…" });
-      await navigate(tabId, GOLD_SCHEDULE_URL);
-    }
-    await setRun({step: "Checking your current courses…", progress: {current: 2, total: totalSteps}});
+    await requireSignedIn();
+    const window = await chrome.windows.getLastFocused({windowTypes: ['normal']});
+    const tab = await chrome.tabs.create({url: GOLD_SCHEDULE_URL, active: false, windowId: window.id});
+    tabId = automationTabId = tab.id;
+    await waitForDocument(tabId, "", "GOLD didn't load in time.", 12_000);
+    await dismissGate(tabId);
+    const quarters = (await waitForScheduleOptions(tabId)).map(normalizeScheduleQuarter).filter(Boolean);
+    return quarters.filter(quarter => quarters.indexOf(quarter) === quarters.lastIndexOf(quarter));
+  } catch (error) {
+    if (tabId !== null && await goldSignInRequired(tabId, error)) throw noGoldCapture(true);
+    throw error;
+  } finally {
+    automationTabId = null;
+    automationController = null;
+    if (tabId !== null) await chrome.tabs.remove(tabId).catch(() => {});
+    preparing = false;
+  }
+}
+
+async function captureSchedule(tabId, warnings, totalSteps, targetQuarter) {
+  let issue = null;
+  try {
+    await setRun({step: targetQuarter ? `Checking your ${targetQuarter} schedule…` : "Checking your current courses…",
+      progress: {current: 2, total: totalSteps}});
     // The Dean's Letter may still be covering the schedule on a first visit.
     // Dismissing it is harmless when the audit already cleared it.
     await dismissGate(tabId);
+    let token = null;
+    if (targetQuarter) {
+      issue = 'not_loaded';
+      if (targetQuarter !== normalizeScheduleQuarter(targetQuarter)) throw new Error("Choose a valid GOLD schedule quarter.");
+      const selectionDeadline = Date.now() + 12_000;
+      let selection;
+      token = newToken();
+      do {
+        await waitForScheduleOptions(tabId);
+        selection = await inject(tabId, selectScheduleQuarter, [targetQuarter, token]);
+        if (!selection.waiting) break;
+        await sleep(300);
+      } while (Date.now() < selectionDeadline);
+      if (selection.waiting) throw new Error("GOLD did not finish opening the starting schedule. Try again.");
+      if (!selection.matched) {
+        issue = 'unavailable';
+        throw new Error(`GOLD did not offer ${targetQuarter}. Load the available quarters and try again.`);
+      }
+      if (!selection.changed) token = null;
+    }
     const deadline = Date.now() + 30_000;
     let state;
     while (Date.now() < deadline) {
-      state = await inject(tabId, scheduleState);
+      try {
+        state = await inject(tabId, scheduleState);
+      } catch (error) {
+        if (!token || error instanceof AutomationTabClosedError) throw error;
+        if (await goldSignInRequired(tabId, error)) throw noGoldCapture(true);
+        await sleep(300);
+        continue;
+      }
       if (state.signIn) throw noGoldCapture(true);
-      if (state.ready) break;
+      if (state.ready && (!targetQuarter || normalizeScheduleQuarter(state.quarter) === targetQuarter)) {
+        try {
+          if (!targetQuarter || await inject(tabId, scheduleQuarterResponse, [token])) {
+            const html = await inject(tabId, capturePage, targetQuarter ? [targetQuarter, token] : []);
+            if (html || !targetQuarter) return {html, quarter: state.quarter};
+          }
+        } catch (error) {
+          if (!token || error instanceof AutomationTabClosedError) throw error;
+          if (await goldSignInRequired(tabId, error)) throw noGoldCapture(true);
+        }
+      }
       await assertOnGold(tabId);
       await sleep(300);
     }
-    if (!state?.ready) throw new Error(state?.found
+    throw new Error(targetQuarter ? `GOLD did not finish loading ${targetQuarter}. Load the available quarters and try again.` : state?.found
       ? "GOLD's schedule content did not finish loading"
       : "the page didn't show GOLD's schedule controls");
-    return { html: await inject(tabId, capturePage), quarter: state.quarter };
   } catch (error) {
     if (error instanceof AutomationTabClosedError) throw error;
     throwIfTabClosed();
     warnings.push(`Couldn't capture your schedule (${reason(error)}). Schedule details weren't updated.`);
-    return { html: null, quarter: null, signInRequired: await goldSignInRequired(tabId, error) };
+    const signInRequired = await goldSignInRequired(tabId, error);
+    return {html: null, quarter: null, signInRequired, issue: signInRequired ? null : issue, message: reason(error)};
   }
 }
 

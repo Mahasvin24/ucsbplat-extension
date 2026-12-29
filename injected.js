@@ -40,6 +40,98 @@ export function scheduleState() {
   };
 }
 
+export function scheduleQuarterOptions() {
+  const dropdown = document.querySelector('#ctl00_pageContent_quarterDropDown, #pageContent_quarterDropDown');
+  const options = Array.from(dropdown?.options || [])
+    .filter(option => option.value.trim() && !option.matches(':disabled') && option.label.length <= 80)
+    .map(option => option.label.trim());
+  return {ready: document.readyState === 'complete' && !!dropdown && !dropdown.disabled, options};
+}
+
+export function selectScheduleQuarter(target, token) {
+  const dropdown = document.querySelector('#ctl00_pageContent_quarterDropDown, #pageContent_quarterDropDown');
+  if (!dropdown || dropdown.disabled) return {matched: false};
+  const matches = Array.from(dropdown.options).filter(option => option.value.trim() && !option.matches(':disabled')
+    && option.label.trim().replace(/\s+/g, ' ').toUpperCase() === target);
+  if (matches.length !== 1) return {matched: false};
+  const [option] = matches;
+  if (option.selected) return {matched: true, changed: false};
+
+  // Changing the selector is synchronous. The schedule is still for the previous
+  // quarter until GOLD posts back or returns a recognizable enrollment change.
+  const gridSelector = '#ctl00_pageContent_ScheduleGrid, #pageContent_ScheduleGrid';
+  const rows = () => Array.from(document.querySelector(gridSelector)?.querySelectorAll('.scheduleItem') || []);
+  const visibleText = element => {
+    if (!element || !element.getClientRects().length) return '';
+    const text = [];
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      if (parent.closest('[hidden], [aria-hidden="true"], .raDiv, .RadAjaxLoadingPanel, [role="status"], script, style')
+          || !parent.getClientRects().length || getComputedStyle(parent).visibility !== 'visible') continue;
+      text.push(node.textContent);
+    }
+    return text.join('').trim().replace(/\s+/g, ' ');
+  };
+  const readUnits = element => {
+    const match = visibleText(element).match(/^(\d+(?:\.\d+)?)(?: units?)?$/i);
+    return match ? Number(match[1]) : null;
+  };
+  const enrollment = row => {
+    const heading = row.querySelector('.courseTitle');
+    const title = visibleText(heading?.querySelector('[id$="CourseHeadingLabel"]') || heading);
+    const acronym = title.match(/^([A-Z][A-Z& ]* \d{1,4}[A-Z]*) +- /i)?.[1]?.toUpperCase();
+    const code = visibleText(row.querySelector('.col-lg-info-first .col-sm-3.col-xs-4'));
+    const units = readUnits(row.querySelector('.col-lg-info-first .col-sm-4.col-xs-4'));
+    return acronym ? {acronym, code: /^\d{5}$/.test(code) ? code : null, units} : null;
+  };
+  const complete = enrollments => {
+    const total = readUnits(document.querySelector('#ctl00_pageContent_totalUnitsScheduleLabel, #pageContent_totalUnitsScheduleLabel')
+      || document.querySelector('#ctl00_pageContent_totalUnitsScheduleWaitlistLabel, #pageContent_totalUnitsScheduleWaitlistLabel'));
+    if (total === null || enrollments.some(row => row?.units == null)) return false;
+    const rowUnits = enrollments.reduce((sum, row) => sum + row.units, 0);
+    return Math.abs(rowUnits - total) < 0.000001;
+  };
+  const oldEnrollments = rows().map(enrollment);
+  const oldComplete = complete(oldEnrollments);
+  if (oldEnrollments.some(row => !row) || (!oldEnrollments.length && !oldComplete)) {
+    return {matched: true, waiting: true};
+  }
+  const root = document.documentElement;
+  root.dataset.ucsbplatScheduleRun = token;
+  const observer = new MutationObserver(() => {
+    const enrollments = rows().map(enrollment);
+    const completeResponse = oldComplete && complete(enrollments);
+    // Even a newly inserted grid can contain copied rows from the old term. An
+    // in-place response needs evidence for every enrollment and the reported total.
+    const replaced = completeResponse && enrollments.length > 0 && enrollments.every(({acronym, code}) => {
+      const previous = oldEnrollments.filter(enrolled => enrolled.acronym === acronym);
+      return !previous.length || (code && previous.every(enrolled => enrolled.code && enrolled.code !== code));
+    });
+    const becameEmpty = completeResponse && enrollments.length === 0 && oldEnrollments.length > 0;
+    if (replaced || becameEmpty) {
+      delete root.dataset.ucsbplatScheduleRun;
+    } else {
+      root.dataset.ucsbplatScheduleRun = token;
+    }
+  });
+  observer.observe(root, {childList: true, characterData: true, subtree: true, attributes: true,
+    attributeFilter: ['hidden', 'aria-hidden', 'style', 'class']});
+  setTimeout(() => observer.disconnect(), 30_000);
+  option.selected = true;
+  dropdown.dispatchEvent(new Event('change', {bubbles: true}));
+  return {matched: true, changed: true};
+}
+
+export function scheduleQuarterResponse(token) {
+  const grid = document.querySelector('#ctl00_pageContent_ScheduleGrid, #pageContent_ScheduleGrid');
+  const enrolledUnits = document.querySelector('#ctl00_pageContent_totalUnitsScheduleLabel, #pageContent_totalUnitsScheduleLabel');
+  const combinedUnits = document.querySelector('#ctl00_pageContent_totalUnitsScheduleWaitlistLabel, #pageContent_totalUnitsScheduleWaitlistLabel');
+  const units = (enrolledUnits || combinedUnits)?.textContent.trim() || '';
+  return document.documentElement.dataset.ucsbplatScheduleRun !== token
+    && (!!grid?.querySelector('.scheduleItem') || /^0(?:\.0+)?(?:\s|$)/.test(units));
+}
+
 export function dismissWelcomeLetter() {
   const button = document.querySelector("#pageContent_btnDeanLetterConfirm");
   if (!button || button.offsetParent === null) return { clicked: false };
@@ -139,9 +231,15 @@ export function domSize() {
 // The degree audit encodes meaning in its exact column spacing, so the markup
 // is never reformatted — only whole elements the parser throws away are cut,
 // which drops roughly two thirds of the bytes.
-export function capturePage() {
+export function capturePage(scheduleQuarter = null, scheduleToken = null) {
+  if (scheduleQuarter) {
+    const dropdown = document.querySelector('#ctl00_pageContent_quarterDropDown, #pageContent_quarterDropDown');
+    const selected = dropdown?.selectedOptions[0]?.label.trim().replace(/\s+/g, ' ').toUpperCase();
+    if (selected !== scheduleQuarter || document.documentElement.dataset.ucsbplatScheduleRun === scheduleToken) return null;
+  }
   delete document.documentElement.dataset.ucsbplatRun;
   const clone = document.documentElement.cloneNode(true);
+  delete clone.dataset.ucsbplatScheduleRun;
   for (const node of clone.querySelectorAll('[data-ucsbplat-audit-run]')) delete node.dataset.ucsbplatAuditRun;
   // HTML attributes do not track a select's current value after client-side changes.
   const selects = document.querySelectorAll('select');

@@ -71,8 +71,26 @@ pages the extension never captured/submitted (for example, a tab closed during a
 
 Release v1.6 uses protocol v5 and the corresponding website changes. No new database
 migration is needed; the existing selector columns and per-major audit tables are reused. A website message
-cannot start GOLD automation or read extension storage. Status receipts contain no captured
+cannot start a GOLD sync or read extension storage. In builds supporting quarter selection,
+an explicit **Load GOLD quarters** action reads only the available labels from **My Schedule**
+and closes the temporary tab. Sync still requires popup confirmation in protocol v5.
+Status receipts contain no captured
 HTML, expire on the server after 15 minutes, and are erased with course-data deletion.
+
+### Schedule quarter selection
+
+The request's optional `schedule_quarter` contains the intended season and year. For a targeted
+request, the helper resolves exactly one enabled GOLD option and checks the selected term
+again when capturing the page. A new document can confirm the result. For in-place updates,
+the helper waits for evidence that every enrollment is fresh and the enrolled units match the
+reported total, or that the refreshed schedule explicitly shows zero courses. A target
+that GOLD does not offer leaves its saved schedule intact. Available audits can still sync
+and the website reports the resulting partial save.
+
+The v5 ping advertises `scheduleQuarterSelection` so the website can require the updated
+helper for targeted actions. Requests without a target use GOLD's default quarter. The website
+checks the returned selected quarter independently before writing and needs the term-scoped
+schedule migration before deploying this feature.
 
 ## Pointing at a server
 
