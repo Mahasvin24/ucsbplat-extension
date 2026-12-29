@@ -98,8 +98,25 @@ export function selectScheduleQuarter(target, token) {
     return {matched: true, waiting: true};
   }
   const root = document.documentElement;
+  const oldGrid = document.querySelector(gridSelector);
+  const oldTotal = document.querySelector('#ctl00_pageContent_totalUnitsScheduleLabel, #pageContent_totalUnitsScheduleLabel')
+    || document.querySelector('#ctl00_pageContent_totalUnitsScheduleWaitlistLabel, #pageContent_totalUnitsScheduleWaitlistLabel');
   root.dataset.ucsbplatScheduleRun = token;
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver(records => {
+    if (!oldEnrollments.length && oldComplete) {
+      const currentTotal = document.querySelector('#ctl00_pageContent_totalUnitsScheduleLabel, #pageContent_totalUnitsScheduleLabel')
+        || document.querySelector('#ctl00_pageContent_totalUnitsScheduleWaitlistLabel, #pageContent_totalUnitsScheduleWaitlistLabel');
+      const emptyTotalUpdated = records.some(record => record.target === oldTotal || record.target === currentTotal
+        || (record.type === 'childList' && (record.addedNodes.length || record.removedNodes.length)
+          && (record.target === oldTotal?.parentElement || record.target === currentTotal?.parentElement)));
+      const currentGrid = document.querySelector(gridSelector);
+      const gridReplaced = currentGrid && currentGrid !== oldGrid && records.some(record => record.type === 'childList'
+        && (Array.from(record.removedNodes).includes(oldGrid) || Array.from(record.addedNodes).includes(currentGrid)));
+      if (gridReplaced && !rows().length && readUnits(currentTotal) === 0 && emptyTotalUpdated) {
+        delete root.dataset.ucsbplatScheduleRun;
+        return;
+      }
+    }
     const enrollments = rows().map(enrollment);
     const completeResponse = oldComplete && complete(enrollments);
     // Even a newly inserted grid can contain copied rows from the old term. An

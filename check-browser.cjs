@@ -192,8 +192,25 @@ const fixture = `<!doctype html><html><body>
     });
     check(await page.evaluate(() => scheduleQuarterResponse('summer') && capturePage('SUMMER 2027', 'summer') !== null),
       'an offered summer quarter can complete with a fresh explicit empty result');
-    await page.evaluate(() => document.querySelector('select').insertAdjacentHTML('beforeend', '<option value="dup">Spring 2027</option>'));
-    check(!(await page.evaluate(() => selectScheduleQuarter('SPRING 2027', 'duplicate'))).matched,
+    await page.setContent(`<select id="pageContent_quarterDropDown"><option value="old" selected>Fall 2026</option><option value="new">Winter 2027</option></select>
+      <div id="pageContent_ScheduleGrid"></div><span id="pageContent_totalUnitsScheduleWaitlistLabel">0 Units</span>`);
+    await page.addScriptTag({content: injected});
+    await page.evaluate(() => selectScheduleQuarter('WINTER 2027', 'empty-to-empty'));
+    check(await page.evaluate(() => !scheduleQuarterResponse('empty-to-empty')),
+      'changing between empty quarters keeps the previous zero schedule blocked');
+    await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<span>Unrelated update</span>'));
+    check(await page.evaluate(() => !scheduleQuarterResponse('empty-to-empty')),
+      'an unrelated cosmetic mutation cannot verify an empty schedule');
+    await page.evaluate(() => {
+      const grid = document.querySelector('#pageContent_ScheduleGrid');
+      grid.replaceWith(grid.cloneNode(true));
+      document.querySelector('#pageContent_totalUnitsScheduleWaitlistLabel').textContent = '0 Units';
+    });
+    check(await page.evaluate(() => scheduleQuarterResponse('empty-to-empty')
+      && capturePage('WINTER 2027', 'empty-to-empty') !== null),
+      'a replaced empty grid and refreshed zero total complete empty-to-empty quarter selection');
+    await page.evaluate(() => document.querySelector('select').insertAdjacentHTML('beforeend', '<option value="dup">Winter 2027</option>'));
+    check(!(await page.evaluate(() => selectScheduleQuarter('WINTER 2027', 'duplicate'))).matched,
       'duplicate target labels are ambiguous');
     await page.goto('about:blank');
     await page.setContent(quarterFixture.replace('value="20264" selected','value="20264"').replace('value="20272"', 'value="20272" selected'));
