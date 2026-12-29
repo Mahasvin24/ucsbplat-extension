@@ -125,16 +125,167 @@ const fixture = `<!doctype html><html><body>
       check(!(await page.evaluate(() => scheduleState())).ready, 'quarter dropdown alone does not mean schedule has loaded');
       await page.evaluate(prefix => {
         const grid = document.createElement('div'); grid.id = prefix + 'ScheduleGrid'; document.body.append(grid);
+      }, prefix);
+      check(!(await page.evaluate(() => scheduleState())).ready, 'empty schedule grid alone does not prove an empty schedule');
+      await page.evaluate(prefix => {
+        document.getElementById(prefix + 'ScheduleGrid').innerHTML = '<div class="scheduleItem"><p class="courseTitle">MATH 8 - TRANSITION TO HIGHER MATHEMATICS</p></div>';
         document.querySelector('select').selectedIndex = 1;
       }, prefix);
-      check((await page.evaluate(() => scheduleState())).ready, 'loaded schedule accepts either GOLD control ID format');
+      check(!(await page.evaluate(() => scheduleState())).ready, 'a course heading alone does not establish a complete enrolled row');
+      await page.evaluate(prefix => {
+        const grid = document.getElementById(prefix + 'ScheduleGrid');
+        grid.querySelector('.scheduleItem').insertAdjacentHTML('beforeend',
+          '<div class="col-lg-info-first"><div>12345</div><div><span data-status="Waitlisted">4.0 Units</span></div></div>');
+        grid.insertAdjacentHTML('beforeend', '<div id="WaitListGrid"><div class="scheduleItem"></div></div>');
+      }, prefix);
+      check(!(await page.evaluate(() => scheduleState())).ready, 'a code and units from a marked waitlist descendant do not complete an enrolled row');
+      await page.evaluate(prefix => {
+        const grid = document.getElementById(prefix + 'ScheduleGrid');
+        grid.querySelector('.col-lg-info-first').insertAdjacentHTML('beforeend', '<div>4.0 Units</div>');
+        grid.querySelector('.scheduleItem').insertAdjacentHTML('beforeend',
+          '<div class="session"><div data-status="Waitlisted"><div class="col-lg-time">8:00 AM-8:50 AM</div></div></div>');
+        grid.insertAdjacentHTML('afterend', `<span id="${prefix}totalUnitsScheduleLabel">8.0</span>`);
+      }, prefix);
+      check(!(await page.evaluate(() => scheduleState())).ready, 'recognized enrolled units must match the enrolled schedule total');
+      await page.evaluate(prefix => {
+        document.getElementById(prefix + 'totalUnitsScheduleLabel').textContent = '4.0';
+      }, prefix);
+      check(!(await page.evaluate(() => scheduleState())).ready, 'marked nested time columns do not complete an enrolled meeting');
+      await page.evaluate(prefix => {
+        document.getElementById(prefix + 'ScheduleGrid').querySelector('.session')
+          .insertAdjacentHTML('beforeend', '<div class="col-lg-time">T.B.A.</div>');
+      }, prefix);
+      check((await page.evaluate(() => scheduleState())).ready, 'explicit TBA is a valid enrolled meeting state');
+      await page.evaluate(prefix => {
+        const grid = document.getElementById(prefix + 'ScheduleGrid');
+        grid.querySelector('.session').remove();
+        grid.querySelector('.col-lg-info-first').insertAdjacentHTML('beforeend', '<div>Grading: L</div>');
+      }, prefix);
+      check((await page.evaluate(() => scheduleState())).ready, 'complete enrollment details establish a course without scheduled meetings');
       const captured = await page.evaluate(() => new DOMParser().parseFromString(capturePage(), 'text/html').querySelector('option[selected]').textContent);
       check(captured === 'Spring 2027', 'captured HTML preserves the live quarter selection instead of the initial default');
       await page.evaluate(prefix => {
+        const grid = document.getElementById(prefix + 'ScheduleGrid');
+        grid.innerHTML = '<div class="scheduleItem"><p class="courseTitle"> </p></div>';
+      }, prefix);
+      check(!(await page.evaluate(() => scheduleState())).ready, 'an incomplete enrolled row does not advance capture');
+      await page.evaluate(prefix => {
+        const grid = document.getElementById(prefix + 'ScheduleGrid');
+        grid.innerHTML = '<div class="scheduleItem waitlist-item"><p class="courseTitle">MATH 8 - TRANSITION TO HIGHER MATHEMATICS</p></div>';
+        document.getElementById(prefix + 'totalUnitsScheduleLabel').remove();
+        const units = document.createElement('span');
+        units.id = prefix + 'totalUnitsScheduleWaitlistLabel';
+        units.textContent = '4.0';
+        document.body.append(units);
+      }, prefix);
+      check(!(await page.evaluate(() => scheduleState())).ready, 'waitlisted rows and combined units alone do not prove enrollment or its absence');
+      await page.evaluate(prefix => {
+        const units = document.createElement('span');
+        units.id = prefix + 'totalUnitsScheduleLabel';
+        units.textContent = '0.0 Units';
+        document.body.append(units);
+      }, prefix);
+      check((await page.evaluate(() => scheduleState())).ready, 'explicit zero enrolled units are ready even with waitlisted units');
+      await page.evaluate(prefix => {
         document.getElementById(prefix + 'ScheduleGrid').remove();
-        const units = document.createElement('span'); units.id = prefix + 'totalUnitsScheduleWaitlistLabel'; units.textContent = '0 Units'; document.body.append(units);
+        document.getElementById(prefix + 'totalUnitsScheduleLabel').remove();
+        document.getElementById(prefix + 'totalUnitsScheduleWaitlistLabel').textContent = '0 Units';
       }, prefix);
       check((await page.evaluate(() => scheduleState())).ready, 'explicit zero-unit schedule is a valid empty capture');
+
+      const enrolled = (acronym, code) => `<div class="scheduleItem"><p class="courseTitle">${acronym} - COURSE</p>
+        <div class="col-lg-info-first"><div>${code}</div><div>Grading: L</div><div>4.0 Units</div></div></div>`;
+      await page.setContent(`<select id="${prefix}quarterDropDown"><option>Fall 2026</option></select>
+        <div id="${prefix}ScheduleGrid">${enrolled('MATH 108B', '31765')}${enrolled('WRIT 50', '31773')}</div>
+        <span id="${prefix}totalUnitsScheduleWaitlistLabel">8.0</span>`);
+      await page.addScriptTag({content: injected});
+      check((await page.evaluate(() => scheduleState())).ready, 'matching combined units can establish completeness with no waitlist entries');
+      await page.evaluate(prefix => {
+        document.getElementById(prefix + 'ScheduleGrid').insertAdjacentHTML('afterend',
+          `<span id="${prefix}totalUnitsScheduleLabel">8.0</span>`);
+      }, prefix);
+      const timing = (days, time) => `<div class="col-lg-days">${days}</div><div class="col-lg-time">${time}</div>`;
+      const columns = timing('M W', '2:00 PM-3:15 PM');
+      const session = `<div class="session">${columns}</div>`;
+      const wrapper = contents => `<div class="col-lg-info-second">${contents}</div>`;
+      const timedMeeting = (days, time) => wrapper(`<div class="session">${timing(days, time)}</div>`);
+      const partialSession = '<div class="session"><div class="col-lg-time">3:00 PM-4:00 PM</div></div>';
+      for (const [label, markup, ready] of [
+        ['present empty wrapper', wrapper(''), false],
+        ['wrapper containing only a waitlist session', wrapper(`<div data-status="Waitlisted">${session}</div>`), false],
+        ['meeting columns without a session', wrapper(columns), false],
+        ['valid session outside an empty wrapper', `${wrapper('')}${session}`, false],
+        ['populated wrapper alongside an empty wrapper', `${wrapper(session)}${wrapper('')}`, false],
+        ['valid session alongside a partial session', wrapper(session + partialSession), false],
+        ['time range missing its end', timedMeeting('M W', '2:00 PM-'), false],
+        ['time range missing its start', timedMeeting('M W', '-3:15 PM'), false],
+        ['time with invalid minutes', timedMeeting('M W', '2:60 PM-3:15 PM'), false],
+        ['time with invalid hour', timedMeeting('M W', '13:00 PM-3:15 PM'), false],
+        ['time with an unsupported period', timedMeeting('M W', '2:00 XM-3:15 PM'), false],
+        ['reversed time range', timedMeeting('M W', '3:15 PM-2:00 PM'), false],
+        ['zero-duration time range', timedMeeting('M W', '2:00 PM-2:00 PM'), false],
+        ['unknown day pattern', timedMeeting('M XYZ', '2:00 PM-3:15 PM'), false],
+        ['unsupported weekend day', timedMeeting('S', '2:00 PM-3:15 PM'), false],
+        ['TBA days with a broken time range', timedMeeting('TBA', '2:00 PM-'), false],
+        ['populated wrapper', wrapper(session), true],
+        ['compact days and formatted noon crossover', timedMeeting('TR', '11:05&nbsp;am - 12:10 PM'), true],
+        ['existing one-digit minutes', timedMeeting('M W', '02:0 pm - 3:15 Pm'), true],
+        ['explicitly unscheduled session', wrapper('<div class="session"><div class="col-lg-time">T.B.A.</div></div>'), true],
+        ['scheduled days with explicit TBA time', timedMeeting('M W', 'T.B.A.'), true],
+        ['explicit TBA days with a complete time', timedMeeting('TBA', '2:00 PM-3:15 PM'), true],
+        ['explicit asynchronous session', wrapper('<div class="session">Asynchronous</div>'), true],
+        ['enrollment without a meeting wrapper', '', true],
+      ]) {
+        await page.evaluate(markup => {
+          const item = document.querySelectorAll('.scheduleItem')[1];
+          item.querySelectorAll('.col-lg-info-second, .session').forEach(node => node.remove());
+          item.insertAdjacentHTML('beforeend', markup);
+        }, markup);
+        check((await page.evaluate(() => scheduleState())).ready === ready, `schedule completeness: ${label}`);
+      }
+      const exam = (details, course = 'WRIT 50') => `<div class="finalBlock">
+        <span class="fontbold">${course} - COURSE</span><div>Final</div>${details}</div>`;
+      const detail = value => `<div>${value}</div>`;
+      for (const [label, markup, ready] of [
+        ['missing detail column', exam(''), false],
+        ['empty detail', exam(detail(' ')), false],
+        ['malformed detail', exam(detail('See instructor')), false],
+        ['partial time', exam(detail('Wednesday, December 9, 2026 12:00 PM -')), false],
+        ['impossible date', exam(detail('Wednesday, February 29, 2026 12:00 PM - 3:00 PM')), false],
+        ['reversed range', exam(detail('Wednesday, December 9, 2026 3:00 PM - 12:00 PM')), false],
+        ['complete final', exam(detail('Wednesday, December 9, 2026 12:00PM - 3:00 PM')), true],
+        ['explicit no final', exam(detail('No Final Exam Scheduled')), true],
+        ['unlisted final', '', true],
+        ['finals footnote', '<div class="finalBlock">Check exam locations separately.</div>', true],
+        ['unrelated course', exam(detail(''), 'EARTH 20'), true],
+        ['waitlisted entry', `<div class="waitlisted-finals">${exam(detail(''))}</div>`, true],
+      ]) {
+        await page.evaluate(markup => {
+          document.querySelectorAll('.finalBlock, .waitlisted-finals').forEach(node => node.remove());
+          document.body.insertAdjacentHTML('beforeend', markup);
+        }, markup);
+        check((await page.evaluate(() => scheduleState())).ready === ready, `final completeness: ${label}`);
+      }
+      await page.evaluate(() => document.querySelector('.waitlisted-finals').remove());
+      await page.evaluate(prefix => {
+        document.getElementById(prefix + 'totalUnitsScheduleLabel').remove();
+        document.querySelectorAll('.scheduleItem')[1].remove();
+      }, prefix);
+      check(!(await page.evaluate(() => scheduleState())).ready, 'a combined total of eight cannot validate a lone four-unit row');
+      await page.evaluate(prefix => {
+        const grid = document.getElementById(prefix + 'ScheduleGrid');
+        grid.insertAdjacentHTML('afterend', '<div id="WaitListGrid"><div class="scheduleItem"><p class="courseTitle">PHYS 1 - PHYSICS</p></div></div>');
+      }, prefix);
+      check(!(await page.evaluate(() => scheduleState())).ready, 'a mixed combined total does not establish enrolled units');
+      await page.evaluate(prefix => {
+        document.getElementById(prefix + 'totalUnitsScheduleWaitlistLabel').textContent = '4.0';
+      }, prefix);
+      check(!(await page.evaluate(() => scheduleState())).ready, 'numerical agreement is insufficient with mixed combined-only markup');
+      await page.evaluate(prefix => {
+        document.getElementById('WaitListGrid').remove();
+        document.getElementById(prefix + 'totalUnitsScheduleWaitlistLabel').remove();
+      }, prefix);
+      check(!(await page.evaluate(() => scheduleState())).ready, 'complete-looking rows without totals do not establish a complete schedule');
     }
     console.log(`${passed} real-browser GOLD control checks passed`);
   } finally {

@@ -28,15 +28,124 @@ export function documentState(token) {
 export function scheduleState() {
   const dropdown = document.querySelector('[id="ctl00_pageContent_quarterDropDown"], [id="pageContent_quarterDropDown"]');
   const grid = document.querySelector('[id="ctl00_pageContent_ScheduleGrid"], [id="pageContent_ScheduleGrid"]');
-  const units = document.querySelector('[id="ctl00_pageContent_totalUnitsScheduleWaitlistLabel"], [id="pageContent_totalUnitsScheduleWaitlistLabel"]');
+  const enrolledUnits = document.querySelector('[id="ctl00_pageContent_totalUnitsScheduleLabel"], [id="pageContent_totalUnitsScheduleLabel"]');
+  const combinedUnits = document.querySelector('[id="ctl00_pageContent_totalUnitsScheduleWaitlistLabel"], [id="pageContent_totalUnitsScheduleWaitlistLabel"]');
   const busy = Array.from(document.querySelectorAll('.raDiv, .RadAjaxLoadingPanel, [aria-busy="true"]'))
     .some(element => element.getClientRects().length > 0);
+  const quarter = dropdown?.selectedOptions[0]?.textContent.trim() || null;
+  const enrolledGrid = grid?.cloneNode(true);
+  const nonEnrollment = /wait[\s_-]*list|registration[\s_-]*cart/i;
+  const waitlist = /wait[\s_-]*list/i;
+  const markers = node => `${node.id} ${node.getAttribute('class') || ''} ${node.getAttribute('data-status') || ''}`;
+  function removeNonEnrollment(container) {
+    for (const node of container?.querySelectorAll('*') || []) {
+      if (nonEnrollment.test(markers(node))) node.remove();
+    }
+  }
+  removeNonEnrollment(enrolledGrid);
+  const enrolledItems = Array.from(enrolledGrid?.querySelectorAll('.scheduleItem') || []);
+  const unitTotal = /^(\d+(?:\.\d+)?)(?:\s+units?)?$/i;
+  const classUnits = /^(\d+(?:\.\d+)?) Units$/;
+  const unscheduled = /^(?:t\.?b\.?a\.?|to be announced|arranged|by arrangement|asynchronous)$/i;
+  const clockTime = /^(0?[1-9]|1[0-2]):([0-5]?[0-9])\s+([AP]M)$/i;
+  const finalTime = /^[a-z]+,\s*([a-z]+) (\d{1,2}), (\d{4})\s+(\d{1,2}:\d{2}\s*[AP]M\s*-\s*\d{1,2}:\d{2}\s*[AP]M)$/i;
+  const noFinal = /^no final(?: exam)?(?:(?: is)? scheduled)?\.?$/i;
+  const months = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august',
+    'september', 'october', 'november', 'december'];
+  function text(element) {
+    return (element?.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+  function completeTimeRange(range) {
+    const clocks = range.split('-');
+    if (clocks.length !== 2) return false;
+    const [start, end] = clocks.map(clock => {
+      const match = clockTime.exec(clock.trim());
+      if (!match) return null;
+      const [, hour, minute, period] = match;
+      return (Number(hour) % 12) * 60 + Number(minute) + (period.toUpperCase() === 'PM' ? 720 : 0);
+    });
+    return start !== null && end !== null && start < end;
+  }
+  function completeFinalTime(details) {
+    if (noFinal.test(details)) return true;
+    const match = finalTime.exec(details);
+    if (!match) return false;
+    const [, monthName, day, year, times] = match;
+    const month = months.indexOf(monthName.toLowerCase());
+    if (month === -1 || Number(year) === 0) return false;
+    const date = new Date(0);
+    date.setUTCFullYear(Number(year), month, Number(day));
+    return date.getUTCMonth() === month && date.getUTCDate() === Number(day)
+      && completeTimeRange(times.replace(/\s*([AP]M)/gi, ' $1'));
+  }
+  function completeListedFinals() {
+    const acronym = heading => text(heading).split(/\s+-\s+/)[0];
+    const enrolledCodes = new Set(enrolledItems.map(item => acronym(item.querySelector('p.courseTitle'))));
+    return Array.from(document.querySelectorAll('div.finalBlock')).every(block => {
+      for (let node = block; node; node = node.parentElement) {
+        if (nonEnrollment.test(markers(node))) return true;
+      }
+      const enrolledBlock = block.cloneNode(true);
+      removeNonEnrollment(enrolledBlock);
+      const heading = enrolledBlock.querySelector('span.fontbold');
+      if (!heading || !enrolledCodes.has(acronym(heading))) return true;
+      return completeFinalTime(text(enrolledBlock.querySelectorAll('div')[1]));
+    });
+  }
+  function completeMeeting(session) {
+    function column(selector) {
+      const cells = Array.from(session.querySelectorAll(selector));
+      const cell = cells.find(element => element.closest('.session') === session);
+      cell?.querySelectorAll('label').forEach(label => label.remove());
+      return text(cell);
+    }
+    const days = column('.col-lg-days');
+    const time = column('.col-lg-time');
+    const scheduledDays = /^[MTWRF]+$/.test(days.replace(/\s/g, ''));
+    if (unscheduled.test(time)) return !days || unscheduled.test(days) || scheduledDays;
+    const hasTimeRange = completeTimeRange(time);
+    if (unscheduled.test(days)) return !time || hasTimeRange;
+    return (scheduledDays && hasTimeRange) || (!days && !time && unscheduled.test(text(session)));
+  }
+  function completeItemUnits(item) {
+    const own = selector => Array.from(item.querySelectorAll(selector))
+      .filter(element => element.closest('.scheduleItem') === item);
+    const heading = own('p.courseTitle')[0];
+    const fields = Array.from(own('div.col-lg-info-first')[0]?.querySelectorAll('div') || [])
+      .filter(element => element.closest('.scheduleItem') === item).map(text);
+    const units = fields.map(value => classUnits.exec(value)).findLast(Boolean);
+    const sessions = own('.session');
+    const populatedWrappers = new Set(sessions.map(session => session.closest('.col-lg-info-second')));
+    // An empty meeting wrapper may still be loading even if the enrollment totals match.
+    if (own('.col-lg-info-second').some(wrapper => !populatedWrappers.has(wrapper))) return null;
+    const completeTiming = sessions.length
+      ? sessions.every(completeMeeting)
+      : fields.some(value => /^Grading:\s*\S/.test(value));
+    // Without a meeting wrapper, complete enrollment metadata still identifies a course.
+    if (!/\d/.test(text(heading).split(/\s+-\s+/)[0])
+        || !fields.some(value => /^\d{5}$/.test(value)) || !units || !completeTiming) return null;
+    return Number(units[1]);
+  }
+  const rowUnits = enrolledItems.map(completeItemUnits);
+  function hasWaitlistMarkup() {
+    const row = '.scheduleItem, .session';
+    return Array.from(document.querySelectorAll('[id], [class], [data-status]')).some(node =>
+      node !== combinedUnits && waitlist.test(markers(node))
+      && (grid?.contains(node) || node.matches(row) || !!node.querySelector(row)));
+  }
+  // Require a total that corroborates the rendered rows. Mixed schedule totals
+  // cannot distinguish enrolled and waitlisted units.
+  const totalLabel = enrolledUnits || (combinedUnits && !hasWaitlistMarkup() ? combinedUnits : null);
+  const reportedUnits = unitTotal.exec(text(totalLabel));
+  const parsedUnits = rowUnits.reduce((sum, units) => sum + (units ?? 0), 0);
+  const complete = rowUnits.every(units => units !== null) && !!reportedUnits
+    && Math.abs(Number(reportedUnits[1]) - parsedUnits) <= 1e-6;
   return {
     found: !!dropdown,
     signIn: !!document.querySelector('input[type="password"], form[action*="/cas/login"]'),
-    ready: document.readyState === 'complete' && !!dropdown?.selectedOptions[0]
-      && !busy && (!!grid || /^0(?:\.0+)?(?:\s|$)/.test(units?.textContent.trim() || '')),
-    quarter: dropdown?.selectedOptions[0]?.textContent.trim() || null,
+    ready: document.readyState === 'complete' && /^(fall|winter|spring|summer)\s+\d{4}\b/i.test(quarter || '')
+      && !busy && complete && completeListedFinals(),
+    quarter,
   };
 }
 
