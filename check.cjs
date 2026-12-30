@@ -515,6 +515,10 @@ async function popupScenario(initialState, {respond} = {}) {
   await idle(s);
   check(s.storage.local.lastRun.status === 'confirm' && s.calls.posts.length === 1 && !s.calls.posts[0].confirm_major_change,
     'website major replacement waits for profile confirmation without popup resend flags');
+  const websiteReview = await internal(s, {type: 'GET_POPUP_STATE'});
+  const refusedPopup = await internal(s, {type: 'CONFIRM_MAJOR_CHANGE'});
+  check(websiteReview.websiteReview && !refusedPopup.started && s.calls.posts.length === 1,
+    'only the profile can confirm a website-managed major replacement');
   s.job.status = 'running';
   s.job.review = {confirmed: true, stored_program_code: 'OLD', incoming_program_code: 'NEW'};
   const continued = await external(s, {type: 'UCSBPLAT_CONTINUE_SYNC', action: 'sync_all', requestId});

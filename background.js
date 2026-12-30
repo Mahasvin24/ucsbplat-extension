@@ -257,7 +257,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         pending = null;
         local = await chrome.storage.local.get(["lastRun", "pendingChange"]);
       }
-      sendResponse({ ...local, pendingWebsiteAction: pending, expiredRequestId });
+      sendResponse({ ...local, pendingWebsiteAction: pending, expiredRequestId,
+        websiteReview: Boolean(activeRun && local.pendingChange?.requestId === activeRun.requestId) });
     })().catch(() => sendResponse({ error: "Could not check this update. Open your UCSBPlat profile to try again." }));
     return true;
   }
@@ -280,6 +281,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({ cancelled: true });
     })();
     return true;
+  }
+  if (["CONFIRM_MAJOR_CHANGE", "CANCEL_MAJOR_CHANGE"].includes(message?.type) && activeRun) {
+    sendResponse({started: false, message: "Review this major change on your UCSBPlat profile."});
+    return;
   }
   if (message?.type === "CONFIRM_MAJOR_CHANGE") {
     const canConfirm = !running && Boolean(awaitingConfirmation);

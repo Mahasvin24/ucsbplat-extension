@@ -14,13 +14,13 @@ const labels = {
   idle: "GOLD sync", prepared: "Ready to sync", starting: "Starting update…",
   running: "Sync in progress", confirm: "Review major change", success: "Update saved",
   partial: "Some data was saved", error: "Update needs attention", signin: "Sign in required",
-  cancelled: "Update cancelled", expired: "Confirmation expired",
+  cancelled: "Update cancelled", expired: "Confirmation expired", websiteReview: "Review on UCSBPlat",
 };
 
 function showStatus(status, message = "") {
   document.body.dataset.state = status;
   els.intro.hidden = status !== "idle";
-  els.website.hidden = status !== "idle";
+  els.website.hidden = !["idle", "websiteReview"].includes(status);
   els.websiteAction.hidden = !["prepared", "starting"].includes(status);
   els.safeCloseNote.hidden = status !== 'running';
   if (status === "error") {
@@ -108,7 +108,8 @@ async function render() {
   else if (["running", "confirm"].includes(lastRun.status)) viewRequestId = lastRun.requestId;
   const relevantRun = viewRequestId && lastRun.requestId === viewRequestId ? lastRun : {};
   const popup = preparedAction?.popup ?? relevantRun.popup;
-  const confirming = relevantRun.status === "confirm" && pendingChange?.requestId === viewRequestId;
+  const websiteReview = relevantRun.status === "confirm" && state.websiteReview === true;
+  const confirming = !websiteReview && relevantRun.status === "confirm" && pendingChange?.requestId === viewRequestId;
   els.websiteActionTitle.textContent = popup?.title ?? "";
   els.websiteActionDetail.textContent = popup?.detail ?? "";
   els.run.hidden = !preparedAction;
@@ -121,8 +122,9 @@ async function render() {
   els.confirmNo.disabled = false;
   els.confirmMessage.textContent = confirming ? pendingChange.message : "";
   const status = submitting ? "starting" : preparedAction ? "prepared"
-    : confirming ? "confirm" : relevantRun.status || "idle";
+    : websiteReview ? "websiteReview" : confirming ? "confirm" : relevantRun.status || "idle";
   showStatus(status, status === "running" ? "Follow progress on your UCSBPlat profile."
+    : websiteReview ? "Review this major change on your UCSBPlat profile."
     : status === "prepared" || confirming ? "" : relevantRun.message ?? "");
   renderPlan(popup, status);
 }
