@@ -26,56 +26,35 @@ Either page alone is still worth sending, so a failure on one is reported as a w
 is sent anyway. The captured HTML is the student's full transcript: it is never written to extension
 storage, never logged, and is dropped as soon as the request finishes.
 
-The website prepares `add_major`, `sync_all`, or `refresh_major` using a short-lived,
-account-scoped server request ID. The extension resolves that request from the website,
-shows a confirmation window, and starts only after the student confirms. Add-major requires
-both dropdown labels from the website and resolves them to exact GOLD option values; it
-never assumes GOLD's default choice. Refresh-major uses the requested saved pair. Full
-updates capture the schedule once and refresh every saved major in primary-first order.
-Failed captures keep that major's previous requirements and produce a server-owned partial
-result. Wrong audit identities roll back the entire batch. Re-entering a legacy major with
-missing selections repairs the existing row rather than adding a duplicate.
+The website prepares `add_major`, `sync_all`, or `refresh_major` using an
+account-scoped request. Release 1.7 advertises `websiteStart` and `goldMajorOptions`
+over protocol v5. The student confirms the action on UCSBPlat. The extension
+then claims the authorized request once and runs it with the popup closed.
+The legacy popup still works with an older compatible website.
 
-The website decides the saved result. A successful response includes `status: success`
-or `partial`, the database timestamp, stored summary/counts, and warnings. The website displays the detailed result. The popup shows only the website's action text,
-a brief instruction to follow progress on the website, and the final server message. It has no sync history, counts,
-warnings list, or reminder settings. The extension reports running/failure/cancellation to the
-same account-scoped request; it cannot declare a save successful itself. Prepared actions
-can be cancelled in the popup. No captured HTML is written to extension storage.
+The website can load the real GOLD major areas and progress checks for a
+selected area. Loading choices does not execute an audit. Before running a
+check, the helper verifies the chosen pair again. Full updates capture the
+schedule once and refresh saved majors in primary-first order. An identity
+mismatch cannot replace a major without the applicable confirmation. A
+legacy audit with missing selectors can be repaired by adding the same major.
 
-After a failed or partial sync, a website dialog shows the error and offers to run
-GOLD again and send a report. The student must consent and confirm in the extension.
-The report retains the original error, run steps, and submitted pages even if the retry
-succeeds. Reports are encrypted, expire after seven days, and can be deleted through
-Data & privacy. The dialog shows progress followed by a thank-you state once the report
-is saved. Closing it does not stop the run. No captured HTML enters extension storage.
-The temporary **Debug run** toolbar button opens this same dialog on your profile
-for manual testing. It starts a fresh consented report without requiring a prior failure
-and retains submitted pages even on success. Manual tests bypass issue deduplication.
-There is no separate debug page. Remove the temporary button before Web Store submission.
+The server determines the saved result and reports complete or partial saves
+with warnings. When GOLD requires sign-in during a website run, the helper
+stops before submitting. Sign in directly on GOLD and continue on UCSBPlat.
 
-The server suppresses repeat prompts for the same account, action, targets, error,
-warnings, structural diagnostics, and stopped step while its report exists. Pending
-confirmation reserves the issue for 15 minutes; starting the run extends that reservation
-to the report's expiry. Cancellation or course-data deletion releases it.
-Reload the unpacked extension at `chrome://extensions` to pick up the progress reset fix.
-Every new request resets progress; only a fully successful sync reaches 100 percent.
+Automatic issue reports are off until enabled in UCSBPlat Data & privacy.
+Eligible failures can retain error details and encrypted failed pages for seven
+days. With grade storage off, they contain error details only. Students can
+revoke consent and delete their reports. A separate consented retry remains
+available when automatic reporting is off. Those reports retain their disclosed
+policy. Captured pages never enter extension storage.
 
-From the website repository, operators can list reports with
-`python -m scripts.read_sync_reports`, or inspect a reference with
-`python -m scripts.read_sync_reports --id REFERENCE`. To export its HTML, create a private
-directory (mode 700) and add `--raw-dir /absolute/private/directory`. Use the server's
-configured environment; the report encryption uses its Flask secret. The operator tool
-prints metadata only unless raw export is explicitly requested. A report cannot include
-pages the extension never captured/submitted (for example, a tab closed during automation).
-
-Release v1.6 uses protocol v5 and the corresponding website changes. No new database
-migration is needed; the existing selector columns and per-major audit tables are reused. A website message
-cannot start a GOLD sync or read extension storage. In builds supporting quarter selection,
-an explicit **Load GOLD quarters** action reads only the available labels from **My Schedule**
-and closes the temporary tab. Sync still requires popup confirmation in protocol v5.
-Status receipts contain no captured
-HTML, expire on the server after 15 minutes, and are erased with course-data deletion.
+Operator metadata is available from the website repository using
+`python -m scripts.read_sync_reports --id REFERENCE`. Authorized operators can
+export retained HTML into a private directory (mode 700) with `--raw-dir`.
+Schedule `--purge-expired` as described in the website rollout instructions.
+Live receipts contain no captured HTML and expire after 15 minutes.
 
 ### Schedule quarter selection
 

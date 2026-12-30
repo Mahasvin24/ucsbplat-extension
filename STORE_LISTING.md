@@ -24,19 +24,20 @@ this file, `manifest.json`, and <https://ucsbplat.com/privacy>.
 > UCSBPlat keeps your course record in step with GOLD.
 >
 > UCSBPlat can show your degree progress and suggest courses to take next, but it has no
-> way to read GOLD on its own. This extension is that link. When you ask UCSBPlat to add
-> or refresh a selected major, or click "Update my Course Data" on your profile, the extension shows the action
-> for confirmation, opens the relevant GOLD pages, reads them using the GOLD session you
-> are already signed in to, and sends the result to your UCSBPlat account.
+> way to read GOLD on its own. This extension is that link. On UCSBPlat, choose a major
+> or schedule update and confirm the action. The helper uses your existing GOLD session
+> to read the requested pages and sends them to your UCSBPlat account. You can follow
+> progress or cancel on UCSBPlat with the extension popup closed.
 >
-> It runs only when you ask it to. It does not read GOLD in the background, does not run
-> on other websites, and never sees your GOLD password. The pages it reads are used once
-> to pull out your courses and requirements, and are then discarded during a normal sync.
-> If a sync fails, you can consent to run it again and send a report. UCSBPlat keeps that
-> run's captured GOLD pages for up to 7 days, even if the retry succeeds, to investigate.
-> Reports are encrypted and can be deleted from Data & privacy.
-> They are never logged. You can delete everything it has synced at any time from your
-> UCSBPlat profile page.
+> The helper runs when you ask it to. Sign-in and multi-factor authentication happen
+> directly on GOLD. UCSBPlat uses the requested pages to update your schedule, course
+> history, and degree progress. You can choose whether to retain grades.
+>
+> Optional automatic issue reports help authorized maintainers troubleshoot failures.
+> They can contain error details and encrypted pages from the failed part of an update,
+> retained for seven days. With grade storage off, they contain error details only.
+> A separately approved retry can keep a report and its selected pages until you delete
+> your course data. Manage your choices and delete saved data in Data & privacy.
 >
 > UCSBPlat is a student project by UCSB ACM, sponsored by Associated Students. It is not
 > an official UCSB service and is not affiliated with or endorsed by the University.
@@ -45,9 +46,9 @@ The last paragraph is deliberate. The name and icon use UCSB's marks, and saying
 that this is a sponsored student project rather than a University service answers the
 question a reviewer would otherwise open a rejection to ask.
 
-All syncs begin on the UCSBPlat website. Opening the toolbar opens the standard Chrome popup with an idle link to the
-website. The window displays the website's requested action and simple status;
-saved course details and warnings appear on the website. No reminders open the popup.
+All syncs begin on UCSBPlat. An updated helper runs website-confirmed requests with the
+popup closed. The popup remains available for older compatible websites and links back to
+the profile. The helper does not open reminders.
 
 **Privacy policy URL:** `https://ucsbplat.com/privacy`
 
@@ -177,12 +178,13 @@ The script intercepts all network requests and supplies synthetic confirmation d
 5. Verify both September migrations are applied before the website rollout:
    `2026_09_gold_audit_selection.sql`, then `2026_09_student_audits.sql`. Pause GOLD writes
    during the initial migration until all workers run the multi-major website code.
-   Protocol v5 requires the matching website and Redis. This release needs no additional migration.
+   Review the website release instructions for the diagnostics, authorization, schedules, grades,
+   and planner migrations. Protocol v5 still uses Redis for live sync receipts.
 6. Load the extracted release package unpacked and complete the real-GOLD checks in
    `README.md`: add, full update with two majors, secondary refresh, close/retry, and
    reopen the popup mid-run. Verify the published extension ID and production cookies too.
 7. Upload to the **existing** Web Store item `cffmlcefmeeeiidkdffgjimpjojiibap` so its ID
-   stays stable. Confirm version `1.6` is higher than every previously uploaded package;
+   stays stable. Confirm version `1.7` is higher than every previously uploaded package;
    if it has already been uploaded, increment the manifest version and rebuild.
 8. Replace the old screenshot with the current one, apply both data disclosures above,
    verify publisher contact email and two-step verification, and provide reviewer test
@@ -190,21 +192,11 @@ The script intercepts all network requests and supplies synthetic confirmation d
    or transcript; use an authorized test account or ask review support for the accepted
    alternative when GOLD access cannot be provided.
 
-## Website actions (v1.6 / protocol v5)
+## Website actions (v1.7 / protocol v5)
 
-Website-initiated add-major, full-update, and selected-major-refresh actions use an
-account-scoped server request and require confirmation in the extension popup. The server
-supplies popup confirmation and fallback copy and returns the saved result. Live steps name
-the major being checked. A full update visits every saved major using both stored GOLD
-selectors; adding a major explicitly collects both dropdown labels. The website
-shows detailed results, failure, and cancellation. The toolbar popup cannot start a sync
-without a valid website request, and closing the GOLD tab ends capture with a retryable error. These
-actions collect the same two GOLD pages and academic fields described above and add no
-permissions. A separately consented report retry retains submitted captures for up to
-7 days, including successful retries. The website dialog shows the error, consent,
-progress, and confirmation that the report was saved. Deploy the updated privacy policy before
-submitting this release. Both development harnesses (`check.cjs`, `check-browser.cjs`) are excluded by `package.sh`.
-
-Release v1.6 restores the standard dark toolbar popup with bullet-listed majors.
-Live steps and numbered progress appear only on the website. Closing the popup leaves
-sync active. No permissions or collected fields are added.
+Confirm the action and review the data disclosure in the UCSBPlat profile before the helper
+collects anything. Load major options, add a major, refresh a saved major, and review progress
+with the toolbar unpinned. GOLD sign-in is a separate browser step. Include both the background
+website path and the older popup path in the submission evidence. Keep both permission scopes
+and the published extension ID. The release package excludes the synthetic test harnesses
+and any sample GOLD files.
