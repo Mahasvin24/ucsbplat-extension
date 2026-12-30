@@ -10,14 +10,14 @@ const SYNTH_RUN_TOKEN = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN123';
 
 function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultStatus = 'success',
   auditFails = false, closeAt = null, missingTab = false, hangAt = null, hangChromeAt = null,
-  closeDuringPost = false, committedThenLost = false, initialLocal = {}, audits = null,
+  closeDuringPost = false, committedThenLost = false, initialLocal = {}, initialSession = {}, audits = null,
   wrongSelection = false, unchecked = false, failAuditValue = null, staleResults = 0, closeAuditValue = null,
   resetSelectionAfterRun = false, scheduleDelay = 0, goldRedirect = false, goldLoginPage = false,
   captureEmpty = false, signInDuringAudit = null, deniedSignIn = false, resultsNavigation = false,
   targetQuarter = null, quarterOffered = true, staleSchedule = 0,
   confirmation = 'popup', websiteStatus = null, mismatchOnce = false} = {}) {
-  const storage = {local: {...initialLocal}, session: {}};
-  let runToken = null;
+  const storage = {local: {...initialLocal}, session: {...initialSession}};
+  let runToken = initialSession.activeWebsiteRun?.runToken ?? null;
   let pendingMismatch = mismatchOnce && postStatus === 409;
   let tabExists = !missingTab;
   let shouldClose = closeAt;
@@ -529,9 +529,12 @@ async function popupScenario(initialState, {respond} = {}) {
   ]);
   await idle(s);
   check(dupStarts.filter((r) => r.ok && r.started).length === 1 && s.calls.tabs === 1, 'duplicate website starts reserve exactly one worker');
-  s = setup({confirmation: 'website', websiteStatus: 'authorized', initialLocal: {lastRun: {status: 'running', requestId}}});
+  s = setup({confirmation: 'website', websiteStatus: 'running',
+    initialSession: {activeWebsiteRun: {requestId, runToken: SYNTH_RUN_TOKEN}}});
   await internal(s, {type: 'GET_POPUP_STATE'});
-  check(s.storage.local.lastRun.status === 'error', 'website worker restart reports interruption');
+  check(s.storage.local.lastRun.status === 'error' && s.job.status === 'error'
+    && s.calls.reports[0].run_token === SYNTH_RUN_TOKEN, 'worker restart reports an authenticated interruption');
+  check(!s.storage.session.activeWebsiteRun, 'worker restart removes the released run token');
   s = setup({confirmation: 'website', websiteStatus: 'authorized', initialLocal: {lastRun: {status: 'running', requestId}}});
   s.job.status = 'success';
   await internal(s, {type: 'GET_POPUP_STATE'});

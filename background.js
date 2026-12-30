@@ -38,6 +38,7 @@ let reservedWebsiteRequestId = null;
 let activeRun = null;
 let websiteCancelRequestId = null;
 const WEBSITE_ACTION_KEY = "pendingWebsiteAction";
+const ACTIVE_WEBSITE_RUN_KEY = "activeWebsiteRun";
 const WEBSITE_CONFIRMATION = "website";
 
 const CONFIRM_TTL_MS = 10 * 60 * 1000;
@@ -109,19 +110,22 @@ function ensureRecovered() {
 
 async function recoverInterruptedRun() {
   const { lastRun, pendingChange } = await chrome.storage.local.get(["lastRun", "pendingChange"]);
-  if (lastRun?.status !== "running" && !pendingChange) return;
-  const requestId = pendingChange?.requestId ?? lastRun?.requestId;
+  const stored = await chrome.storage.session.get([ACTIVE_WEBSITE_RUN_KEY, "automationTabId"]);
+  const interrupted = stored[ACTIVE_WEBSITE_RUN_KEY];
+  if (lastRun?.status !== "running" && !pendingChange && !interrupted) return;
+  const requestId = interrupted?.requestId ?? pendingChange?.requestId ?? lastRun?.requestId;
   let job;
   try { if (requestId) job = await getWebsiteRequest(requestId); } catch { /* Report interruption below. */ }
   const message = "The extension was interrupted. Start a new update from your UCSBPlat profile.";
   if (requestId && !["success", "partial"].includes(job?.status)) {
-    job = await reportWebsiteStatus(requestId, "error", message);
+    const runToken = interrupted?.requestId === requestId ? interrupted.runToken : null;
+    job = await reportWebsiteStatus(requestId, "error", message, null, null, runToken) ?? job;
   }
   await chrome.storage.local.remove("pendingChange");
-  await setRun({ status: job?.status || "error", requestId,
-    message: job?.message || message, step: "", finishedAt: Date.now() });
-  const stored = await chrome.storage.session.get("automationTabId");
-  await chrome.storage.session.remove("automationTabId");
+  const terminal = ["success", "partial", "error", "cancelled"].includes(job?.status);
+  await setRun({ status: terminal ? job.status : "error", requestId,
+    message: terminal ? job.message || message : message, step: "", finishedAt: Date.now() });
+  await chrome.storage.session.remove(["automationTabId", ACTIVE_WEBSITE_RUN_KEY]);
   if (stored.automationTabId != null) await chrome.tabs.remove(stored.automationTabId).catch(() => {});
 }
 
@@ -348,6 +352,8 @@ async function beginWebsiteSync(action, requestId) {
     }
     const { job: claimed, runToken } = await claimWebsiteRun(action, requestId);
     activeRun = { requestId, runToken, confirmation: WEBSITE_CONFIRMATION };
+    // Keep the token through a worker restart, without storing any captured pages.
+    await chrome.storage.session.set({ [ACTIVE_WEBSITE_RUN_KEY]: {requestId, runToken} });
     start(runSync(action, requestId, claimed));
     return { started: true };
   } catch (error) {
@@ -375,7 +381,7 @@ async function cancelWebsiteSync(requestId) {
     await chrome.storage.local.remove("pendingChange");
     await reportWebsiteStatus(requestId, "cancelled", "Update cancelled. Nothing was changed.");
     await setRun({ status: "cancelled", step: "", message: "Nothing was changed.", finishedAt: Date.now() });
-    if (activeRun?.requestId === requestId) activeRun = null;
+    if (activeRun?.requestId === requestId) await clearWebsiteRun();
     return { cancelled: true };
   }
   if (running && (activeRequestId === requestId || reservedWebsiteRequestId === requestId)) {
@@ -418,7 +424,7 @@ async function resendWebsiteConfirmed() {
     const requestId = pending?.context.requestId;
     if (requestId) await reportWebsiteStatus(requestId, "error", "That confirmation expired. Run the update again.");
     await setRun({ status: "error", message: "That confirmation expired. Run the update again.", finishedAt: Date.now() });
-    activeRun = null;
+    await clearWebsiteRun();
     return;
   }
   try {
@@ -433,7 +439,7 @@ async function resendWebsiteConfirmed() {
     await reportFailure(error);
   } finally {
     activeRequestId = null;
-    if (!awaitingConfirmation) activeRun = null;
+    if (!awaitingConfirmation) await clearWebsiteRun();
   }
 }
 
@@ -635,7 +641,9 @@ async function runSync(action, requestId, prefetchedJob = null) {
     automationController = null;
     if (tabId !== null) await chrome.tabs.remove(tabId).catch(() => {});
     await chrome.storage.session.remove("automationTabId");
-    if (!awaitingConfirmation || awaitingConfirmation.context.requestId !== requestId) activeRun = null;
+    if (activeRun && (!awaitingConfirmation || awaitingConfirmation.context.requestId !== requestId)) {
+      await clearWebsiteRun();
+    }
     activeRequestId = null;
     websiteCancelRequestId = null;
   }
@@ -1246,11 +1254,17 @@ async function getWebsiteRequest(requestId) {
   return job;
 }
 
-async function reportWebsiteStatus(requestId, status, message, progress = null, recovery = null) {
+async function clearWebsiteRun() {
+  activeRun = null;
+  await chrome.storage.session.remove(ACTIVE_WEBSITE_RUN_KEY);
+}
+
+async function reportWebsiteStatus(requestId, status, message, progress = null, recovery = null, runToken = null) {
   try {
     const response = await websiteFetch(`${UCSBPLAT_ORIGIN}/api/extension/sync-requests/${requestId}`, {
       method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(attachRunToken({status, message, ...(progress ? {progress} : {}), ...(recovery ? {recovery} : {})})),
+      body: JSON.stringify(attachRunToken({status, message, ...(progress ? {progress} : {}),
+        ...(recovery ? {recovery} : {}), ...(runToken ? {run_token: runToken} : {})})),
     }, 5000);
     return response.ok ? readJson(response) : null;
   } catch {
