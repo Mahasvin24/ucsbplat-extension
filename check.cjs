@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const source = fs.readFileSync(path.join(__dirname, 'background.js'), 'utf8')
   .replace(/^import .*?;\n/gms, '');
 const requestId = '11111111-1111-4111-8111-111111111111';
+const SYNTH_RUN_TOKEN = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN123';
 
 function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultStatus = 'success',
   auditFails = false, closeAt = null, missingTab = false, hangAt = null, hangChromeAt = null,
@@ -13,16 +14,20 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
   wrongSelection = false, unchecked = false, failAuditValue = null, staleResults = 0, closeAuditValue = null,
   resetSelectionAfterRun = false, scheduleDelay = 0, goldRedirect = false, goldLoginPage = false,
   captureEmpty = false, signInDuringAudit = null, deniedSignIn = false, resultsNavigation = false,
-  targetQuarter = null, quarterOffered = true, staleSchedule = 0} = {}) {
+  targetQuarter = null, quarterOffered = true, staleSchedule = 0,
+  confirmation = 'popup', websiteStatus = null, mismatchOnce = false} = {}) {
   const storage = {local: {...initialLocal}, session: {}};
+  let runToken = null;
+  let pendingMismatch = mismatchOnce && postStatus === 409;
   let tabExists = !missingTab;
   let shouldClose = closeAt;
   let shouldHang = hangAt;
   let navigating = false;
   const listeners = {updated: []};
-  const calls = {popup: 0, tabs: 0, posts: [], selections: [], reports: [], injections: [], runs: [], tabOptions: [], focused: 0};
+  const calls = {popup: 0, tabs: 0, posts: [], selections: [], reports: [], injections: [], runs: [],
+    tabOptions: [], focused: 0, starts: []};
   let syncWindowExists = false;
-  const job = {request_id: requestId, action, status: 'pending', popup: {
+  const job = {request_id: requestId, action, confirmation, status: websiteStatus ?? 'pending', popup: {
     title: 'Website action title', detail: 'Website explanation', confirm_label: 'Website confirm label',
     running_message: 'Website running message',
   }, audit_selection: {
@@ -134,17 +139,38 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
         shouldHang = null;
         return new Promise((_resolve, reject) => opts.signal.addEventListener('abort', () => reject(new Error('Timeout')), {once: true}));
       }
+      if (url.includes('/sync-requests/') && url.endsWith('/start')) {
+        calls.starts.push(JSON.parse(opts.body));
+        runToken = SYNTH_RUN_TOKEN;
+        job.status = 'running';
+        return response(200, {...job, run_token: runToken});
+      }
       if (url.includes('/sync-requests/')) {
         if (opts.method === 'POST') {
           const report = JSON.parse(opts.body); calls.reports.push(report);
+          if (job.confirmation === 'website' && runToken && report.run_token !== runToken && report.status) {
+            throw new Error('website status without run_token');
+          }
           if (!['success', 'partial', 'error', 'cancelled'].includes(job.status)) Object.assign(job, report);
         }
         return response(200, {...job});
       }
       if (opts.method === 'POST') {
-        calls.posts.push(JSON.parse(opts.body));
-        if (postStatus !== 200 && !(postStatus === 409 && JSON.parse(opts.body).confirm_major_change)) return response(postStatus, {message: 'The update could not be saved.',
+        const payload = JSON.parse(opts.body);
+        calls.posts.push(payload);
+        if (job.confirmation === 'website' && runToken && payload.run_token !== runToken && !payload.confirm_major_change) {
+          throw new Error('website upload without run_token');
+        }
+        if (postStatus === 409 && !payload.confirm_major_change && pendingMismatch) {
+          pendingMismatch = false;
+          job.status = 'confirm';
+          return response(409, {message: 'The update could not be saved.', error: 'program_code_mismatch'});
+        }
+        if (postStatus !== 200 && !(postStatus === 409 && payload.confirm_major_change)
+            && !(mismatchOnce && !pendingMismatch && postStatus === 409)) {
+          return response(postStatus, {message: 'The update could not be saved.',
           ...(postStatus === 409 ? {error: 'program_code_mismatch'} : {})});
+        }
         job.status = resultStatus;
         job.message = 'Website saved result.';
         if (closeDuringPost) listeners.removed(1);
@@ -165,10 +191,19 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
   }
   vm.runInContext(source, context);
   listeners.closeSyncWindow = () => { syncWindowExists = false; listeners.removed(50); };
-  return {context, storage, listeners, calls, job};
+  return {context, storage, listeners, calls, job, runToken: () => runToken};
 }
 let passed = 0;
 function check(condition, label) { assert.ok(condition, label); passed++; }
+const external = (s, message, origin = 'https://ucsbplat.com') => new Promise((resolve) =>
+  s.listeners.external(message, {url: `${origin}/profile/home`}, resolve));
+async function waitFor(predicate, label = 'condition') {
+  for (let i = 0; i < 200; i++) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
 async function popupScenario(initialState, {respond} = {}) {
   let state = initialState;
   const elements = {};
@@ -236,6 +271,7 @@ async function popupScenario(initialState, {respond} = {}) {
   s.listeners.external({type: 'UCSBPLAT_EXTENSION_PING'}, {url: 'https://ucsbplat.com'}, (r) => { reply = r; });
   check(reply.protocolVersion === 5, 'protocol version identifies multi-major extension');
   check(reply.scheduleQuarterSelection === true, 'explicit quarter capability is advertised without changing v5');
+  check(reply.websiteStart === true, 'website-managed start capability is advertised on protocol v5');
   let discovery = setup();
   await new Promise((resolve) => {
     let called = false;
@@ -407,6 +443,62 @@ async function popupScenario(initialState, {respond} = {}) {
     }
     throw new Error('worker stayed locked');
   };
+  s = setup({confirmation: 'website', websiteStatus: 'authorized'});
+  const websiteStart = await external(s, {type: 'UCSBPLAT_START_SYNC', action: 'add_major', requestId});
+  check(websiteStart.ok && websiteStart.started && s.calls.popup === 0 && s.calls.starts.length === 1
+    && s.calls.starts[0].action === 'add_major', 'authorized website request starts in the background without opening the popup');
+  await idle(s);
+  check(s.calls.posts[0].run_token === SYNTH_RUN_TOKEN && s.calls.reports.every((r) => !r.run_token || r.run_token === SYNTH_RUN_TOKEN),
+    'website capture and progress posts include the run token');
+  const rejectedWebsite = await external(setup({confirmation: 'website', websiteStatus: 'authorized'}),
+    {type: 'UCSBPLAT_START_SYNC', action: 'add_major', requestId: 'not-a-uuid'});
+  check(rejectedWebsite.error === 'unsupported_action', 'website start rejects malformed request ids');
+  s = setup({confirmation: 'website', websiteStatus: 'pending'});
+  const wrongStatus = await external(s, {type: 'UCSBPLAT_START_SYNC', action: 'add_major', requestId});
+  check(!wrongStatus.ok && s.calls.starts.length === 0, 'website start refuses unconfirmed requests');
+  s = setup({confirmation: 'website', websiteStatus: 'authorized', scheduleDelay: 8});
+  void external(s, {type: 'UCSBPLAT_START_SYNC', action: 'add_major', requestId});
+  await waitFor(() => vm.runInContext('running', s.context), 'website background run');
+  await external(s, {type: 'UCSBPLAT_CANCEL_SYNC', requestId});
+  await idle(s);
+  check(s.calls.posts.length === 0 && s.job.status === 'cancelled'
+    && s.storage.local.lastRun.status === 'cancelled', 'website cancellation aborts capture before upload');
+  for (const closeAt of ['documentState', 'scheduleState', 'auditReadyState']) {
+    s = setup({confirmation: 'website', websiteStatus: 'authorized', action: 'sync_all', audits: targets, closeAt});
+    await external(s, {type: 'UCSBPLAT_START_SYNC', action: 'sync_all', requestId});
+    await idle(s);
+    check(s.calls.posts.length === 0, `website ${closeAt} closure never submits partial capture`);
+  }
+  s = setup({confirmation: 'website', websiteStatus: 'authorized', action: 'sync_all', postStatus: 409, mismatchOnce: true});
+  await external(s, {type: 'UCSBPLAT_START_SYNC', action: 'sync_all', requestId});
+  await idle(s);
+  check(s.storage.local.lastRun.status === 'confirm' && s.calls.posts.length === 1 && !s.calls.posts[0].confirm_major_change,
+    'website major replacement waits for profile confirmation without popup resend flags');
+  s.job.status = 'running';
+  s.job.review = {confirmed: true, stored_program_code: 'OLD', incoming_program_code: 'NEW'};
+  const continued = await external(s, {type: 'UCSBPLAT_CONTINUE_SYNC', action: 'sync_all', requestId});
+  check(continued.ok && continued.started, 'website continue starts only after server-approved replacement');
+  await idle(s);
+  check(s.calls.posts.length === 2 && s.calls.posts[1].run_token === SYNTH_RUN_TOKEN
+    && !s.calls.posts[1].confirm_major_change && s.storage.local.lastRun.status === 'success',
+    'website continue resubmits the in-memory capture with the original run token');
+  s = setup({confirmation: 'website', websiteStatus: 'authorized'});
+  const dupStarts = await Promise.all([
+    external(s, {type: 'UCSBPLAT_START_SYNC', action: 'add_major', requestId}),
+    external(s, {type: 'UCSBPLAT_START_SYNC', action: 'add_major', requestId}),
+  ]);
+  await idle(s);
+  check(dupStarts.filter((r) => r.ok && r.started).length === 1 && s.calls.tabs === 1, 'duplicate website starts reserve exactly one worker');
+  s = setup({confirmation: 'website', websiteStatus: 'authorized', initialLocal: {lastRun: {status: 'running', requestId}}});
+  await internal(s, {type: 'GET_POPUP_STATE'});
+  check(s.storage.local.lastRun.status === 'error', 'website worker restart reports interruption');
+  s = setup({confirmation: 'website', websiteStatus: 'authorized', initialLocal: {lastRun: {status: 'running', requestId}}});
+  s.job.status = 'success';
+  await internal(s, {type: 'GET_POPUP_STATE'});
+  check(s.storage.local.lastRun.status === 'success', 'website restart preserves committed website success');
+  const popupPrep = setup({confirmation: 'website', websiteStatus: 'authorized'});
+  await assert.rejects(vm.runInContext(`prepareWebsiteAction('add_major', '${requestId}')`, popupPrep.context));
+  check(popupPrep.calls.tabs === 0, 'website-authorized jobs skip popup preparation');
   s = setup();
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
   check(manifest.action.default_popup === 'popup.html', 'toolbar uses the standard Chrome popup');

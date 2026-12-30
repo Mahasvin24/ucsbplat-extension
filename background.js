@@ -33,7 +33,11 @@ const ACTION_ADD_MAJOR = "add_major";
 const ACTION_REFRESH_MAJOR = "refresh_major";
 const WEBSITE_ACTIONS = new Set([ACTION_ADD_MAJOR, ACTION_SYNC_ALL, ACTION_REFRESH_MAJOR]);
 let activeRequestId = null;
+let reservedWebsiteRequestId = null;
+let activeRun = null;
+let websiteCancelRequestId = null;
 const WEBSITE_ACTION_KEY = "pendingWebsiteAction";
+const WEBSITE_CONFIRMATION = "website";
 
 const CONFIRM_TTL_MS = 10 * 60 * 1000;
 
@@ -80,7 +84,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 function throwIfTabClosed() {
-  if (automationTabClosed) throw new AutomationTabClosedError();
+  if (automationTabClosed || automationController?.signal.aborted) throw new AutomationTabClosedError();
 }
 
 async function whileTabOpen(work) {
@@ -157,6 +161,7 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
       protocolVersion: EXTERNAL_PROTOCOL_VERSION,
       extensionVersion: chrome.runtime.getManifest().version,
       scheduleQuarterSelection: true,
+      websiteStart: true,
     });
     return;
   }
@@ -169,13 +174,46 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
   }
 
   if (message?.type === "UCSBPLAT_PREPARE_ACTION") {
-    if (!WEBSITE_ACTIONS.has(message.action) || !/^[0-9a-f-]{36}$/.test(message.requestId ?? "")) {
+    if (!WEBSITE_ACTIONS.has(message.action) || !validRequestId(message.requestId)) {
       sendResponse({ ok: false, error: "unsupported_action" });
       return;
     }
     prepareWebsiteAction(message.action, message.requestId)
       .then((opened) => sendResponse({ ok: true, opened }))
       .catch((error) => sendResponse({ ok: false, error: "could_not_prepare", message: reason(error) }));
+    return true;
+  }
+
+  if (message?.type === "UCSBPLAT_START_SYNC") {
+    if (!WEBSITE_ACTIONS.has(message.action) || !validRequestId(message.requestId)) {
+      sendResponse({ ok: false, error: "unsupported_action" });
+      return;
+    }
+    beginWebsiteSync(message.action, message.requestId)
+      .then((result) => sendResponse(result.started === false ? { ok: false, ...result } : { ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: "could_not_start", message: reason(error) }));
+    return true;
+  }
+
+  if (message?.type === "UCSBPLAT_CANCEL_SYNC") {
+    if (!validRequestId(message.requestId)) {
+      sendResponse({ ok: false, error: "unsupported_action" });
+      return;
+    }
+    cancelWebsiteSync(message.requestId)
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: "could_not_cancel", message: reason(error) }));
+    return true;
+  }
+
+  if (message?.type === "UCSBPLAT_CONTINUE_SYNC") {
+    if (!WEBSITE_ACTIONS.has(message.action) || !validRequestId(message.requestId)) {
+      sendResponse({ ok: false, error: "unsupported_action" });
+      return;
+    }
+    continueWebsiteSync(message.action, message.requestId)
+      .then((result) => sendResponse(result.started === false ? { ok: false, ...result } : { ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: "could_not_continue", message: reason(error) }));
     return true;
   }
 });
@@ -248,12 +286,141 @@ function start(work) {
   });
 }
 
+function validRequestId(requestId) {
+  return /^[0-9a-f-]{36}$/.test(requestId ?? "");
+}
+
+function attachRunToken(payload) {
+  return activeRun?.runToken ? { ...payload, run_token: activeRun.runToken } : payload;
+}
+
+async function claimWebsiteRun(action, requestId) {
+  const response = await websiteFetch(`${UCSBPLAT_ORIGIN}/api/extension/sync-requests/${requestId}/start`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+  const job = await readJson(response);
+  if (!response.ok) throw new Error(job.message ?? "Could not start this website update. Try again.");
+  if (!job.run_token) throw new Error("UCSBPlat did not authorize this update. Confirm it on your profile first.");
+  return { job, runToken: job.run_token };
+}
+
+async function beginWebsiteSync(action, requestId) {
+  await ensureRecovered();
+  if (running || preparing || awaitingConfirmation) {
+    return { started: false, error: "busy", message: "An update is already running." };
+  }
+  running = true;
+  reservedWebsiteRequestId = requestId;
+  try {
+    const job = await getWebsiteRequest(requestId);
+    if (job.action !== action || job.confirmation !== WEBSITE_CONFIRMATION || job.status !== "authorized") {
+      running = false;
+      reservedWebsiteRequestId = null;
+      return { started: false, message: "This request is no longer available. Reload your UCSBPlat profile." };
+    }
+    const { job: claimed, runToken } = await claimWebsiteRun(action, requestId);
+    activeRun = { requestId, runToken, confirmation: WEBSITE_CONFIRMATION };
+    start(runSync(action, requestId, claimed));
+    return { started: true };
+  } catch (error) {
+    running = false;
+    reservedWebsiteRequestId = null;
+    activeRun = null;
+    throw error;
+  }
+}
+
+async function cancelWebsiteSync(requestId) {
+  await ensureRecovered();
+  let cancelled = false;
+  const stored = await chrome.storage.session.get(WEBSITE_ACTION_KEY);
+  const pending = stored[WEBSITE_ACTION_KEY];
+  if (pending?.requestId === requestId) {
+    const message = "Update cancelled. Nothing was changed.";
+    await reportWebsiteStatus(requestId, "cancelled", message);
+    await setRun({ requestId, popup: pending.popup, status: "cancelled", message, step: "", finishedAt: Date.now() });
+    await chrome.storage.session.remove(WEBSITE_ACTION_KEY);
+    return { cancelled: true };
+  }
+  if (awaitingConfirmation?.context.requestId === requestId) {
+    awaitingConfirmation = null;
+    await chrome.storage.local.remove("pendingChange");
+    await reportWebsiteStatus(requestId, "cancelled", "Update cancelled. Nothing was changed.");
+    await setRun({ status: "cancelled", step: "", message: "Nothing was changed.", finishedAt: Date.now() });
+    if (activeRun?.requestId === requestId) activeRun = null;
+    return { cancelled: true };
+  }
+  if (running && (activeRequestId === requestId || reservedWebsiteRequestId === requestId)) {
+    websiteCancelRequestId = requestId;
+    automationController?.abort();
+    cancelled = true;
+  } else if (activeRequestId !== requestId && !running && !preparing) {
+    const message = "Update cancelled. Nothing was changed.";
+    await reportWebsiteStatus(requestId, "cancelled", message);
+    cancelled = true;
+  }
+  return { cancelled };
+}
+
+async function continueWebsiteSync(action, requestId) {
+  await ensureRecovered();
+  if (running || preparing) {
+    return { started: false, error: "busy", message: "An update is already running." };
+  }
+  const pending = awaitingConfirmation;
+  if (!pending || pending.context.requestId !== requestId) {
+    return { started: false, message: "This confirmation is no longer available. Start a new update from your profile." };
+  }
+  const job = await getWebsiteRequest(requestId);
+  if (job.confirmation !== WEBSITE_CONFIRMATION || job.action !== action || job.status !== "running" || !job.review?.confirmed) {
+    return { started: false, message: "Confirm the major replacement on your UCSBPlat profile first." };
+  }
+  if (!activeRun?.runToken || activeRun.requestId !== requestId) {
+    return { started: false, message: "This confirmation expired. Run the update again from your profile." };
+  }
+  start(resendWebsiteConfirmed());
+  return { started: true };
+}
+
+async function resendWebsiteConfirmed() {
+  const pending = awaitingConfirmation;
+  awaitingConfirmation = null;
+  await chrome.storage.local.remove("pendingChange");
+  if (!pending || pending.expiresAt < Date.now()) {
+    const requestId = pending?.context.requestId;
+    if (requestId) await reportWebsiteStatus(requestId, "error", "That confirmation expired. Run the update again.");
+    await setRun({ status: "error", message: "That confirmation expired. Run the update again.", finishedAt: Date.now() });
+    activeRun = null;
+    return;
+  }
+  try {
+    activeRequestId = pending.context.requestId;
+    await setRun({ status: "running", step: "Sending to UCSBPlat…", message: "", startedAt: Date.now(), finishedAt: null });
+    await submit(
+      pending.payload,
+      { ...pending.context, warnings: [...pending.context.warnings, "Your stored major was replaced with this progress check's."] },
+      false,
+    );
+  } catch (error) {
+    await reportFailure(error);
+  } finally {
+    activeRequestId = null;
+    if (!awaitingConfirmation) activeRun = null;
+  }
+}
+
 async function prepareWebsiteAction(action, requestId) {
   await ensureRecovered();
   if (running || preparing || awaitingConfirmation) throw new Error("An update is already running.");
   preparing = true;
   try {
     const job = await getWebsiteRequest(requestId);
+    if (job.confirmation === WEBSITE_CONFIRMATION) {
+      throw new Error("Confirm and start this update on your UCSBPlat profile.");
+    }
     if (job.action !== action || job.status !== "pending" || !validPopup(job.popup)) {
       throw new Error("This request is no longer available. Reload your UCSBPlat profile.");
     }
@@ -298,15 +465,22 @@ async function beginPreparedSync(requestId) {
   }
 }
 
-async function runSync(action, requestId) {
+async function runSync(action, requestId, prefetchedJob = null) {
   let tabId = null;
   activeRequestId = requestId;
+  reservedWebsiteRequestId = null;
   automationTabClosed = false;
   automationController = new AbortController();
   try {
+    if (websiteCancelRequestId === requestId) {
+      const message = "Update cancelled. Nothing was changed.";
+      await reportWebsiteStatus(requestId, "cancelled", message);
+      await setRun({ requestId, status: "cancelled", message, step: "", finishedAt: Date.now() });
+      return;
+    }
     if (!requestId || !WEBSITE_ACTIONS.has(action)) throw new Error("Choose an action on your UCSBPlat profile first.");
     await chrome.storage.local.remove("pendingChange");
-    awaitingConfirmation = null;
+    if (!prefetchedJob) awaitingConfirmation = null;
     await setRun({
       status: "running",
       requestId,
@@ -318,8 +492,14 @@ async function runSync(action, requestId) {
       startedAt: Date.now(),
       finishedAt: null,
     });
-    const job = await getWebsiteRequest(requestId);
-    if (job.action !== action || !["pending", "running"].includes(job.status) || !validPopup(job.popup)) {
+    const job = prefetchedJob ?? await getWebsiteRequest(requestId);
+    const websiteMode = job.confirmation === WEBSITE_CONFIRMATION;
+    if (job.action !== action) throw new Error("This request is no longer available. Start a new update from your profile.");
+    if (websiteMode) {
+      if (job.status !== "running" || !activeRun?.runToken || activeRun.requestId !== requestId) {
+        throw new Error("This request is no longer available. Start a new update from your profile.");
+      }
+    } else if (!["pending", "running"].includes(job.status) || !validPopup(job.popup)) {
       throw new Error("This request is no longer available. Start a new update from your profile.");
     }
     const majorCount = Array.isArray(job.audits) ? job.audits.length : 1;
@@ -415,13 +595,22 @@ async function runSync(action, requestId) {
       { quarter: schedule.quarter, warnings, action, requestId, totalSteps },
     );
   } catch (error) {
-    await reportFailure(error);
+    if (websiteCancelRequestId === requestId) {
+      const message = "Update cancelled. Nothing was changed.";
+      await reportWebsiteStatus(requestId, "cancelled", message);
+      await setRun({ requestId, status: "cancelled", message, step: "", finishedAt: Date.now() });
+      websiteCancelRequestId = null;
+    } else {
+      await reportFailure(error);
+    }
   } finally {
     automationTabId = null;
     automationController = null;
     if (tabId !== null) await chrome.tabs.remove(tabId).catch(() => {});
     await chrome.storage.session.remove("automationTabId");
+    if (!awaitingConfirmation || awaitingConfirmation.context.requestId !== requestId) activeRun = null;
     activeRequestId = null;
+    websiteCancelRequestId = null;
   }
 }
 
@@ -703,12 +892,13 @@ async function submit(payload, context, confirmMajorChange = false) {
 }
 
 function postSync(payload, confirmMajorChange) {
+  const body = confirmMajorChange ? { ...payload, confirm_major_change: true } : attachRunToken(payload);
   return websiteFetch(SYNC_ENDPOINT, {
     method: "POST",
     // Without this the session cookie is never attached and every call is a 401.
     credentials: "include",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(confirmMajorChange ? { ...payload, confirm_major_change: true } : payload),
+    body: JSON.stringify(body),
   });
 }
 
@@ -941,7 +1131,19 @@ function newToken() {
 }
 
 function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  const signal = automationController?.signal;
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new AutomationTabClosedError());
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new AutomationTabClosedError());
+    }, { once: true });
+  });
 }
 
 
@@ -956,7 +1158,7 @@ async function reportWebsiteStatus(requestId, status, message, progress = null, 
   try {
     const response = await websiteFetch(`${UCSBPLAT_ORIGIN}/api/extension/sync-requests/${requestId}`, {
       method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({status, message, ...(progress ? {progress} : {}), ...(recovery ? {recovery} : {})}),
+      body: JSON.stringify(attachRunToken({status, message, ...(progress ? {progress} : {}), ...(recovery ? {recovery} : {})})),
     }, 5000);
     return response.ok ? readJson(response) : null;
   } catch {
