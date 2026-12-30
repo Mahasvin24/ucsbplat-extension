@@ -12,7 +12,7 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
   auditFails = false, closeAt = null, missingTab = false, hangAt = null, hangChromeAt = null,
   closeDuringPost = false, committedThenLost = false, initialLocal = {}, initialSession = {}, audits = null,
   wrongSelection = false, unchecked = false, failAuditValue = null, staleResults = 0, closeAuditValue = null,
-  resetSelectionAfterRun = false, scheduleDelay = 0, goldRedirect = false, goldLoginPage = false,
+  resetSelectionAfterRun = false, scheduleDelay = 0, goldRedirect = false, goldLoginPage = false, opaqueSignIn = false,
   captureEmpty = false, signInDuringAudit = null, deniedSignIn = false, resultsNavigation = false,
   targetQuarter = null, quarterOffered = true, staleSchedule = 0,
   confirmation = 'popup', websiteStatus = null, mismatchOnce = false} = {}) {
@@ -58,7 +58,7 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
       get: async () => {
         if (!tabExists) throw new Error('No tab with id: 1');
         if (navigating) return {url: 'about:blank'};
-        return {url: deniedSignIn ? undefined
+        return {status: 'complete', url: deniedSignIn || opaqueSignIn ? undefined
           : goldRedirect ? 'https://sso.ucsb.edu/cas/login' : 'https://my.sa.ucsb.edu/gold/AcademicProgress.aspx'};
       }, remove: async (id) => { tabExists = false; listeners.removed(id); },
     },
@@ -87,6 +87,7 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
         listeners.removed(1);
       }
       if (!tabExists) throw new Error('No tab with id: 1');
+      if (opaqueSignIn) throw new Error('Cannot access contents of the page. Extension manifest must request permission to access the respective host.');
       if (deniedSignIn) throw new Error('Cannot access contents of url "https://sso.ucsb.edu/cas/login". Extension manifest must request permission to access this host.');
       if (func.name === 'auditReadyState' && resultsNavigation) {
         resultsNavigation = false;
@@ -539,6 +540,11 @@ async function popupScenario(initialState, {respond} = {}) {
   s.job.status = 'success';
   await internal(s, {type: 'GET_POPUP_STATE'});
   check(s.storage.local.lastRun.status === 'success', 'website restart preserves committed website success');
+  s = setup({confirmation: 'website', websiteStatus: 'authorized', opaqueSignIn: true});
+  await external(s, {type: 'UCSBPLAT_START_SYNC', action: 'add_major', requestId});
+  await idle(s);
+  check(s.calls.posts.length === 0 && s.calls.reports.at(-1).recovery === 'gold_signin_required',
+    'Chrome-hidden cross-origin GOLD sign-in pauses without uploading');
   const popupPrep = setup({confirmation: 'website', websiteStatus: 'authorized'});
   await assert.rejects(vm.runInContext(`prepareWebsiteAction('add_major', '${requestId}')`, popupPrep.context));
   check(popupPrep.calls.tabs === 0, 'website-authorized jobs skip popup preparation');

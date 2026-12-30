@@ -1108,7 +1108,7 @@ async function waitForDocument(tabId, token, timeoutMessage, timeoutMs = 60_000)
       }
     } catch (error) {
       if (error instanceof AutomationTabClosedError || error instanceof GoldCaptureError) throw error;
-      if (deniedGoldSignIn(error)) throw noGoldCapture(true);
+      if (await deniedGoldSignIn(tabId, error)) throw noGoldCapture(true);
       erroringSince ??= Date.now();
       if (Date.now() - erroringSince > 8_000) await assertOnGold(tabId);
     }
@@ -1159,9 +1159,15 @@ function isGoldSignInUrl(value) {
     || (url.origin === new URL(GOLD_ORIGIN).origin && /\/(?:login|signin)(?:\.aspx|\/|$)/i.test(url.pathname));
 }
 
-function deniedGoldSignIn(error) {
-  // Chrome may hide a cross-origin tab URL but include it in the scripting error.
-  return isGoldSignInUrl(reason(error).match(/^Cannot access contents of url "([^"]+)"/i)?.[1]);
+async function deniedGoldSignIn(tabId, error) {
+  const message = reason(error);
+  if (isGoldSignInUrl(message.match(/^Cannot access contents of url "([^"]+)"/i)?.[1])) return true;
+  // Chromium can withhold both the URL and its origin once a GOLD tab lands on SSO.
+  // Wait for that navigation to finish and do not attempt to read the page.
+  if (!/^Cannot access contents of the page\. Extension manifest must request permission/i.test(message)) return false;
+  let tab;
+  try { tab = await chrome.tabs.get(tabId); } catch { throw new AutomationTabClosedError(); }
+  return tab.status === 'complete' && !tab.url;
 }
 
 async function assertOnGold(tabId, signIn = false) {
@@ -1178,7 +1184,7 @@ async function assertOnGold(tabId, signIn = false) {
 
 async function goldSignInRequired(tabId, error) {
   if (error instanceof GoldCaptureError) return error.recovery === 'gold_signin_required';
-  if (deniedGoldSignIn(error)) return true;
+  if (await deniedGoldSignIn(tabId, error)) return true;
   try {
     await assertOnGold(tabId);
     const state = await inject(tabId, documentState);
