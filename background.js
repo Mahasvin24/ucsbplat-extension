@@ -15,6 +15,7 @@ import {
   scheduleQuarterResponse,
   scheduleState,
   selectScheduleQuarter,
+  goldSelectOptions,
 } from "./injected.js";
 
 const GOLD_ORIGIN = "https://my.sa.ucsb.edu/gold/";
@@ -161,9 +162,26 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
       protocolVersion: EXTERNAL_PROTOCOL_VERSION,
       extensionVersion: chrome.runtime.getManifest().version,
       scheduleQuarterSelection: true,
+      goldMajorOptions: true,
       websiteStart: true,
     });
     return;
+  }
+
+  if (message?.type === "UCSBPLAT_GOLD_MAJOR_OPTIONS") {
+    const majorArea = message.majorArea;
+    if (majorArea != null && !validGoldOption(majorArea)) {
+      sendResponse({ok: false, message: "Choose a valid GOLD major area first."});
+      return;
+    }
+    readGoldMajorOptions(majorArea)
+      .then((options) => sendResponse({ok: true, options}))
+      .catch((error) => sendResponse({
+        ok: false,
+        message: reason(error),
+        ...(error instanceof GoldCaptureError ? {recovery: error.recovery} : {}),
+      }));
+    return true;
   }
 
   if (message?.type === "UCSBPLAT_SCHEDULE_QUARTERS") {
@@ -288,6 +306,13 @@ function start(work) {
 
 function validRequestId(requestId) {
   return /^[0-9a-f-]{36}$/.test(requestId ?? "");
+}
+
+function validGoldOption(option) {
+  if (!option || typeof option !== "object") return false;
+  const value = typeof option.value === "string" ? option.value.trim() : "";
+  const label = typeof option.label === "string" ? option.label.trim() : "";
+  return Boolean(value || label);
 }
 
 function attachRunToken(payload) {
@@ -547,6 +572,7 @@ async function runSync(action, requestId, prefetchedJob = null) {
         if (schedule.issue && !signInRequired) throw new Error(schedule.message);
         throw noGoldCapture(signInRequired, "Couldn't capture any GOLD pages. Your saved data was kept.");
       }
+      if (websiteMode && signInRequired) throw noGoldCapture(true);
       throwIfTabClosed();
       await setRun({step: 'Saving your schedule and major progress to UCSBPlat…', progress: {current: totalSteps - 1, total: totalSteps},
         ...(signInRequired ? {recovery: 'gold_signin_required'} : {})});
@@ -578,6 +604,7 @@ async function runSync(action, requestId, prefetchedJob = null) {
       warnings.push("Sent your schedule only — UCSBPlat kept the major and requirements it already had.");
     }
 
+    if (websiteMode && signInRequired) throw noGoldCapture(true);
     throwIfTabClosed();
     await setRun({step: "Saving to UCSBPlat…", progress: {current: totalSteps - 1, total: totalSteps},
       ...(signInRequired ? {recovery: 'gold_signin_required'} : {})});
@@ -655,6 +682,59 @@ async function readScheduleQuarters() {
     if (tabId !== null) await chrome.tabs.remove(tabId).catch(() => {});
     preparing = false;
   }
+}
+
+async function readGoldMajorOptions(majorArea) {
+  await ensureRecovered();
+  if (running || preparing || awaitingConfirmation) throw new Error("Wait for the current GOLD sync to finish.");
+  preparing = true;
+  automationTabClosed = false;
+  automationController = new AbortController();
+  let tabId = null;
+  try {
+    await requireSignedIn();
+    const window = await chrome.windows.getLastFocused({windowTypes: ['normal']});
+    const tab = await chrome.tabs.create({url: GOLD_AUDIT_URL, active: false, windowId: window.id});
+    tabId = automationTabId = tab.id;
+    await waitForDocument(tabId, "", "GOLD didn't load in time.", 12_000);
+    await dismissGate(tabId);
+    const listAudits = Boolean(majorArea);
+    if (listAudits) {
+      await chooseAuditSelection(tabId, "major_area", majorArea);
+      await waitForSelection(tabId, true);
+      assertRequestedMajorArea(await inject(tabId, auditSelectionState), majorArea);
+    }
+    return await waitForGoldSelectOptions(tabId, listAudits);
+  } catch (error) {
+    if (tabId !== null && await goldSignInRequired(tabId, error)) throw noGoldCapture(true);
+    throw error;
+  } finally {
+    automationTabId = null;
+    automationController = null;
+    if (tabId !== null) await chrome.tabs.remove(tabId).catch(() => {});
+    preparing = false;
+  }
+}
+
+async function waitForGoldSelectOptions(tabId, listAudits) {
+  const kind = listAudits ? "audits" : "areas";
+  const deadline = Date.now() + 30_000;
+  let previous = null;
+  let stable = 0;
+  let lastOptions = [];
+  while (Date.now() < deadline) {
+    await assertOnGold(tabId);
+    const state = await inject(tabId, goldSelectOptions, [kind]);
+    if (state.signIn) throw noGoldCapture(true);
+    if (!state.found) throw new Error("GOLD's major selection list is missing");
+    if (state.ready && state.options.length && state.signature === previous) stable++;
+    else stable = 0;
+    previous = state.ready ? state.signature : null;
+    if (state.ready) lastOptions = state.options;
+    if (stable >= 2) return lastOptions;
+    await sleep(300);
+  }
+  throw new Error("GOLD's major selection lists did not finish loading.");
 }
 
 async function captureSchedule(tabId, warnings, totalSteps, targetQuarter) {
@@ -799,6 +879,18 @@ function assertRequestedSelection(actual, expected) {
       : normalize(actual[key].label) !== normalize(expected[key]?.label)) {
       throw new Error('GOLD did not select the requested major area and progress check. Your saved progress was kept.');
     }
+  }
+}
+
+function assertRequestedMajorArea(state, expected) {
+  const normalize = (label) => label?.replace(/\s+/g, ' ').trim().toLowerCase();
+  const actual = state.majorArea;
+  if (!actual?.value && !actual?.label) {
+    throw new Error('GOLD did not select the requested major area.');
+  }
+  if (expected?.value ? actual.value !== expected.value
+    : normalize(actual.label) !== normalize(expected?.label)) {
+    throw new Error('GOLD did not select the requested major area.');
   }
 }
 

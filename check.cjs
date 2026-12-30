@@ -125,6 +125,13 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
           if (!wrongSelection) selected[args[0]] = {value: args[1].value || (args[0] === 'major_area' ? 'LS' : 'MATH-BS'), label: args[1].label};
           result = {found: true, matched: args[1].value !== failAuditValue, changed: true};
           break;
+        case 'goldSelectOptions':
+          result = args[0] === 'audits'
+            ? {found: true, ready: true, signIn: goldLoginPage,
+              options: [{value: 'CMPSC-BS', label: 'CS B.S.'}, {value: 'MATH-BS', label: 'Math B.S.'}], signature: 'audits'}
+            : {found: true, ready: true, signIn: goldLoginPage,
+              options: [{value: 'ENGR', label: 'Engineering'}, {value: 'LS', label: 'Letters and Science'}], signature: 'areas'};
+          break;
       }
       return [{result}];
     }},
@@ -185,7 +192,7 @@ function setup({getStatus = 200, action = 'add_major', postStatus = 200, resultS
   });
   for (const name of ['auditSelectionState', 'auditReadyState', 'capturePage', 'chooseAuditOption',
     'clickExpandAll', 'clickRunAudit', 'dismissWelcomeLetter', 'documentState', 'domSize',
-    'ensureInProgressChecked', 'markDocument', 'scheduleState', 'scheduleQuarterOptions',
+    'ensureInProgressChecked', 'goldSelectOptions', 'markDocument', 'scheduleState', 'scheduleQuarterOptions',
     'selectScheduleQuarter', 'scheduleQuarterResponse']) {
     context[name] = ({[name]: function () {}})[name];
   }
@@ -271,6 +278,7 @@ async function popupScenario(initialState, {respond} = {}) {
   s.listeners.external({type: 'UCSBPLAT_EXTENSION_PING'}, {url: 'https://ucsbplat.com'}, (r) => { reply = r; });
   check(reply.protocolVersion === 5, 'protocol version identifies multi-major extension');
   check(reply.scheduleQuarterSelection === true, 'explicit quarter capability is advertised without changing v5');
+  check(reply.goldMajorOptions === true, 'GOLD major discovery capability is advertised on protocol v5');
   check(reply.websiteStart === true, 'website-managed start capability is advertised on protocol v5');
   let discovery = setup();
   await new Promise((resolve) => {
@@ -287,6 +295,30 @@ async function popupScenario(initialState, {respond} = {}) {
   const signedOut = await new Promise(resolve => discovery.listeners.external(
     {type: 'UCSBPLAT_SCHEDULE_QUARTERS'}, {url: 'https://ucsbplat.com/profile/home'}, resolve));
   check(!signedOut.ok && !discovery.calls.tabs, 'quarter discovery requires an active website session');
+  await new Promise((resolve) => {
+    let called = false;
+    discovery.listeners.external({type: 'UCSBPLAT_GOLD_MAJOR_OPTIONS'}, {url: 'https://evil.example'}, () => { called = true; });
+    setImmediate(() => { check(!called && !discovery.calls.tabs, 'untrusted page cannot discover GOLD majors'); resolve(); });
+  });
+  discovery = setup();
+  const majorAreas = await new Promise(resolve => discovery.listeners.external(
+    {type: 'UCSBPLAT_GOLD_MAJOR_OPTIONS'}, {url: 'https://ucsbplat.com/profile/home'}, resolve));
+  check(majorAreas.ok && majorAreas.options.map((option) => option.value).join(',') === 'ENGR,LS'
+    && discovery.calls.tabs === 1 && !discovery.calls.posts.length,
+  'trusted major discovery opens the audit page and returns major areas without running an audit');
+  const progressChecks = await new Promise(resolve => discovery.listeners.external(
+    {type: 'UCSBPLAT_GOLD_MAJOR_OPTIONS', majorArea: {value: 'ENGR', label: 'Engineering'}},
+    {url: 'https://ucsbplat.com/profile/home'}, resolve));
+  check(progressChecks.ok && progressChecks.options[0].value === 'CMPSC-BS'
+    && discovery.calls.selections[0][0] === 'major_area' && discovery.calls.selections[0][1].value === 'ENGR',
+  'dependent progress checks require the requested major area to be selected first');
+  discovery = setup({getStatus: 401});
+  const majorsSignedOut = await new Promise(resolve => discovery.listeners.external(
+    {type: 'UCSBPLAT_GOLD_MAJOR_OPTIONS'}, {url: 'https://ucsbplat.com/profile/home'}, resolve));
+  check(!majorsSignedOut.ok && !discovery.calls.tabs, 'major discovery requires an active website session');
+  const invalidArea = await new Promise(resolve => setup().listeners.external(
+    {type: 'UCSBPLAT_GOLD_MAJOR_OPTIONS', majorArea: {}}, {url: 'https://ucsbplat.com'}, resolve));
+  check(!invalidArea.ok && invalidArea.message, 'invalid major area requests are rejected without opening GOLD');
   await vm.runInContext(`prepareWebsiteAction('add_major', '${requestId}')`, s.context);
   check(s.storage.session.pendingWebsiteAction.requestId === requestId && s.calls.tabs === 0, 'preparation does not start GOLD');
   await vm.runInContext(`runSync('add_major', '${requestId}')`, s.context);
@@ -378,7 +410,7 @@ async function popupScenario(initialState, {respond} = {}) {
   check(s.calls.posts[0].schedule_page && s.calls.posts[0].major_progress_checks[0].major_progress_check
     && !s.calls.posts[0].major_progress_checks[1].major_progress_check
     && s.calls.posts[0].recovery === 'gold_signin_required'
-    && s.storage.local.lastRun.status === 'partial', 'a login page during a later audit preserves usable captures and recovery');
+    && s.storage.local.lastRun.status === 'partial', 'popup sync keeps partial captures when GOLD later needs sign-in');
   s = setup({action: 'sync_all', audits: targets, resultsNavigation: true});
   await vm.runInContext(`runSync('sync_all', '${requestId}')`, s.context);
   check(s.storage.local.lastRun.status === 'success' && s.calls.posts[0].major_progress_checks.every(c => c.major_progress_check),
@@ -450,6 +482,14 @@ async function popupScenario(initialState, {respond} = {}) {
   await idle(s);
   check(s.calls.posts[0].run_token === SYNTH_RUN_TOKEN && s.calls.reports.every((r) => !r.run_token || r.run_token === SYNTH_RUN_TOKEN),
     'website capture and progress posts include the run token');
+  s = setup({confirmation: 'website', websiteStatus: 'authorized', action: 'sync_all', audits: targets, signInDuringAudit: 'MATH-BS'});
+  const websiteSigninStart = await external(s, {type: 'UCSBPLAT_START_SYNC', action: 'sync_all', requestId});
+  check(websiteSigninStart.ok && websiteSigninStart.started, 'website GOLD sign-in case starts in the background');
+  await idle(s);
+  const websiteSignin = s.calls.reports.at(-1);
+  check(s.calls.posts.length === 0 && s.storage.local.lastRun.status === 'error'
+    && websiteSignin?.status === 'error' && websiteSignin?.recovery === 'gold_signin_required',
+  'website-managed sync never submits a partial save when GOLD requires sign-in');
   const rejectedWebsite = await external(setup({confirmation: 'website', websiteStatus: 'authorized'}),
     {type: 'UCSBPLAT_START_SYNC', action: 'add_major', requestId: 'not-a-uuid'});
   check(rejectedWebsite.error === 'unsupported_action', 'website start rejects malformed request ids');

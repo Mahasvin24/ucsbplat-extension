@@ -272,6 +272,26 @@ export function ensureInProgressChecked() {
   return { found: true, checked: checkbox.checked };
 }
 
+export function goldSelectOptions(kind) {
+  const listingAudits = kind === 'audits';
+  const selector = listingAudits
+    ? '#pageContent_availableAuditsList'
+    : '#pageContent_availableMajorsList';
+  const select = document.querySelector(selector);
+  const busy = Array.from(document.querySelectorAll('.raDiv, .RadAjaxLoadingPanel, [aria-busy="true"]'))
+    .some((element) => element.getClientRects().length > 0);
+  const options = Array.from(select?.options || [])
+    .filter((option) => option.value.trim() && !option.disabled && option.textContent.trim().length <= 200)
+    .map((option) => ({value: option.value.trim(), label: option.textContent.trim()}));
+  return {
+    found: !!select,
+    signIn: !!document.querySelector('input[type="password"], form[action*="/cas/login"]'),
+    ready: document.readyState === 'complete' && !!select && !select.disabled && !busy,
+    options,
+    signature: `${select?.value || ''}:${options.map((option) => `${option.value}:${option.label}`).join('|')}`,
+  };
+}
+
 export function auditSelectionState() {
   function selectedOption(selector) {
     const select = document.querySelector(selector);

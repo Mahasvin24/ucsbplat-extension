@@ -56,10 +56,24 @@ const fixture = `<!doctype html><html><body>
     });
     const original = await page.evaluate(() => auditSelectionState());
     check(original.majorArea.value === 'LS' && original.audit.value === 'MATH-BS', 'read both independently selected fields');
+    const areaSnapshot = await page.evaluate(() => goldSelectOptions('areas'));
+    check(areaSnapshot.ready && areaSnapshot.options.map((option) => option.value).join(',') === 'LS,ENGR',
+      'major-area discovery reads every enabled GOLD option without running an audit');
     check((await page.evaluate(() => chooseAuditOption('major_area', {label: ' engineering '}))).changed, 'label selects first dropdown without guessing a value');
+    check(!(await page.evaluate(() => goldSelectOptions('audits'))).ready,
+      'progress-check discovery waits until the dependent list finishes reloading');
     check(!(await page.evaluate(() => auditSelectionState())).ready, 'asynchronous dropdown reload is not ready');
     await page.waitForFunction(() => auditSelectionState().ready);
     check((await page.evaluate(() => auditSelectionState())).signature !== original.signature, 'dependent dropdown changes its readiness signature');
+    check((await page.evaluate(() => goldSelectOptions('audits'))).options.some((option) => option.value === 'CMPSC-BS'),
+      'progress-check discovery returns the dependent GOLD options after the area change settles');
+    const signatures = await page.evaluate(async () => {
+      const first = goldSelectOptions('audits');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const second = goldSelectOptions('audits');
+      return [first.signature, second.signature];
+    });
+    check(signatures[0] === signatures[1], 'stable dependent options expose a repeatable signature for polling');
     check((await page.evaluate(() => chooseAuditOption('audit', {label: 'bs  -  computer science'}))).matched, 'second dropdown matches normalized exact label');
     check(!(await page.evaluate(() => chooseAuditOption('audit', {value: 'MISSING', label: 'BS - Computer Science'}))).matched, 'missing saved value does not silently select a different option');
     check(!(await page.evaluate(() => chooseAuditOption('audit', {value: ''}))).matched, 'placeholder cannot be selected as a major');
