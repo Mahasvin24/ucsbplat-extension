@@ -595,7 +595,7 @@ async function runSync(action, requestId, prefetchedJob = null) {
       warnings,
       savedSelection,
       true,
-      {index: 0, total: totalSteps},
+      {index: 0, total: totalSteps, verifyLabels: action === ACTION_ADD_MAJOR},
     );
     const signInRequired = schedule.signInRequired || audit.signInRequired;
     if (!schedule.html && !audit.html) {
@@ -823,7 +823,7 @@ async function captureAudit(tabId, warnings, savedSelection, navigateToAudit = t
     await dismissGate(tabId);
     if (savedSelection) await restoreAuditSelection(tabId, savedSelection);
     const selection = await readAuditSelection(tabId);
-    if (savedSelection) assertRequestedSelection(selection, savedSelection);
+    if (savedSelection) assertRequestedSelection(selection, savedSelection, plan.verifyLabels);
     const majorName = selection.audit.label;
     await setRun({step: `Including in-progress courses for ${majorName}…`});
     const checkbox = await inject(tabId, ensureInProgressChecked);
@@ -880,11 +880,12 @@ async function chooseAuditSelection(tabId, kind, option) {
   }
 }
 
-function assertRequestedSelection(actual, expected) {
+function assertRequestedSelection(actual, expected, verifyLabels = false) {
   const normalize = (label) => label?.replace(/\s+/g, ' ').trim().toLowerCase();
   for (const key of ['major_area', 'audit']) {
-    if (expected[key]?.value ? actual[key].value !== expected[key].value
-      : normalize(actual[key].label) !== normalize(expected[key]?.label)) {
+    const value = expected[key]?.value;
+    const differentLabel = normalize(actual[key].label) !== normalize(expected[key]?.label);
+    if ((value && actual[key].value !== value) || ((!value || verifyLabels) && differentLabel)) {
       throw new Error('GOLD did not select the requested major area and progress check. Your saved progress was kept.');
     }
   }
